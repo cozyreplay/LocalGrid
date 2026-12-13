@@ -1,0 +1,10 @@
+{
+  "name": "localgrid",
+  "version": "2.0.0",
+  "description": "Music archive and discography tracker with a local Node.js backend",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=16" },
+  "author": "cozyreplay",
+  "license": "MIT"
+}

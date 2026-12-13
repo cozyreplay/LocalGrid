@@ -1,0 +1,5 @@
+# User data
+data/db.json
+data/db.json.tmp
+data/uploads/*
+!data/uploads/.gitkeep

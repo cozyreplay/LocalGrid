@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalGrid — Music Archive</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141417'/%3E%3Cpath d='M8 8h7v7H8zM17 8h7v7h-7zM8 17h7v7H8z' fill='%23fff'/%3E%3Crect x='17' y='17' width='7' height='7' fill='%236c8cff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app"></div>
+
+<footer id="player">
+  <div class="pl-top">
+    <div class="pl-cover" id="plCover"></div>
+    <div class="pl-meta">
+      <div class="pl-title"><span id="plTitle">Nothing playing</span></div>
+      <div class="pl-sub"><span id="plArtist">Pick a track to start</span><span class="badge era-badge" id="plEra" hidden></span></div>
+    </div>
+    <div class="pl-controls">
+      <button class="icon-btn" id="btnPrev" title="Previous"></button>
+      <button class="play-main" id="btnPlay" title="Play / Pause (Space)"></button>
+      <button class="icon-btn" id="btnNext" title="Next"></button>
+    </div>
+  </div>
+  <div class="pl-scrub">
+    <span class="mono" id="tCur">0:00</span>
+    <input type="range" id="scrub" min="0" max="1000" value="0" step="1">
+    <span class="mono" id="tTot">0:00</span>
+  </div>
+  <div class="pl-extra"><div class="pl-extra-in">
+    <button class="icon-btn" id="btnShuffle" title="Shuffle"></button>
+    <button class="icon-btn" id="btnLoop" title="Loop"></button>
+    <button class="icon-btn" id="btnQueue" title="Queue"></button>
+    <select id="speed" title="Playback speed">
+      <option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option>
+    </select>
+    <button class="icon-btn" id="btnMute" title="Mute"></button>
+    <input type="range" id="vol" min="0" max="100" value="80">
+  </div></div>
+</footer>
+
+<div id="drawerRoot"></div>
+<div id="menuRoot"></div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>
