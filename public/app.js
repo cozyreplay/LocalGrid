@@ -25,6 +25,7 @@ const I = {
   star: '<svg viewBox="0 0 24 24"><path d="m12 17.3 6.2 3.7-1.6-7L22 9.2l-7.2-.6L12 2 9.2 8.6 2 9.2l5.5 4.8-1.7 7z"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg>',
   plus: '<svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   logo: '<svg viewBox="0 0 32 32"><path d="M4 4h11v11H4zM17 4h11v11H17zM4 17h11v11H4z" fill="#fff"/><rect x="17" y="17" width="11" height="11" fill="#6c8cff"/></svg>',
 };
 
@@ -35,6 +36,16 @@ const TYPES = ['', 'Leak', 'Demo', 'Stem', 'OG File', 'Studio', 'Live', 'Remix',
 
 /* ───────────── Storage ───────────── */
 let state = { artists: [], eras: [], tracks: [], settings: { compact: false } };
+const SETTING_DEFAULTS = { gapless: true, crossfade: 0, autoNext: true, colorMode: 'track' };
+/** Settings with defaults filled in (older saved libraries lack the newer keys). */
+const S = () => ({ ...SETTING_DEFAULTS, ...state.settings });
+/** Title colour per the "track title colour" setting: era = always the era's colour, track = the track's own colour, play = own colour, era colour while it's the current track. */
+function ttColor(t, te = tEra(t)) {
+  const m = S().colorMode;
+  if (m === 'era') return te?.color || t.color || '';
+  if (m === 'play') return cur === t.id ? (te?.color || t.color || '') : (t.color || '');
+  return t.color || '';
+}
 async function loadState() {
   const r = await fetch('/api/state'); if (!r.ok) throw new Error('Could not load data');
   state = { ...state, ...(await r.json()) };
@@ -63,7 +74,9 @@ const delFile = url => url && url.startsWith('/files/') ? fetch('/api/file?url='
 
 /* ───────────── Helpers ───────────── */
 const artist = id => state.artists.find(a => a.id === id);
-const era = id => state.eras.find(e => e.id === id);
+const era = id => id ? state.eras.find(e => e.id === id) : undefined;
+/** A track's era, only if it really belongs to the same artist. */
+const tEra = t => { const e = t && era(t.eraId); return e && e.artistId === t.artistId ? e : undefined; };
 const track = id => state.tracks.find(t => t.id === id);
 const fmt = s => { if (!isFinite(s) || s == null) return '–:––'; s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const hue = str => { let h = 0; for (const c of str || '') h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
@@ -170,6 +183,7 @@ window.addEventListener('hashchange', () => { ui.tab = 'all'; ui.openRows.clear(
 function topbar(extra = '') {
   return `<div class="topbar glass">
     <div class="logo" data-home>${I.logo}<span>LocalGrid</span></div>
+    <button class="icon-btn gear-btn" data-settings title="Settings" aria-label="Settings">${I.gear}</button>
     ${extra}</div>`;
 }
 
@@ -249,8 +263,8 @@ function renderArtist(app, a) {
   const all = state.tracks.filter(t => t.artistId === a.id), s = artistStats(a);
   const visible = filterTracks(all, ui.tab);
   const eras = state.eras.filter(e => e.artistId === a.id).sort((x, y) => (x.yearStart || 9999) - (y.yearStart || 9999) || x.title.localeCompare(y.title));
-  const groups = eras.map(e => ({ e, ts: visible.filter(t => t.eraId === e.id) }));
-  const loose = visible.filter(t => !t.eraId || !era(t.eraId));
+  const groups = eras.map(e => ({ e, ts: visible.filter(t => tEra(t) === e) }));
+  const loose = visible.filter(t => !tEra(t));
   if (loose.length) groups.push({ e: null, ts: loose });
   const shown = groups.filter(g => g.ts.length || (ui.tab === 'all' && g.e));
 
@@ -271,7 +285,7 @@ function renderArtist(app, a) {
   </div>`;
 
   // accent glow from artist image (era hover/open can retint)
-  dominant(a.banner || a.image, a.name).then(c => $('#artistView')?.style.setProperty('--accent', c));
+  dominant(a.banner || a.image, a.name).then(c => $('#artistView')?.style.setProperty('--glow', c));
 
   $('#back').onclick = () => location.hash = '#/';
   $('#addEra').onclick = () => eraForm(a.id);
@@ -297,8 +311,8 @@ function eraSection(e, ts, a) {
       <span class="chev-wrap" title="Open / close">${I.chev.replace('<svg', '<svg class="chev"')}</span></div>`
     : `<div class="era-head"><div class="grow"><h3>Unsorted</h3><div class="yr">No era assigned · ${ts.length} tracks</div></div><span class="chev-wrap">${I.chev.replace('<svg', '<svg class="chev"')}</span></div>`;
   return `<section class="era ${open ? 'open' : ''}" data-key="${key}">${head}
-    <div class="era-body"><div class="tl-head"><span>#</span><span>Title</span><span>Details</span><span>Date</span><span></span><span style="text-align:right">Time</span><span></span></div>
-    ${ts.length ? groupVersions(ts).map(x => trackRow(x.t, x.n, x.child)).join('') : '<div class="feat" style="padding:16px 12px;color:var(--muted)">No tracks in this category.</div>'}</div></section>`;
+    <div class="era-body"><div class="tl-head"><span>#</span><span></span><span>Title</span><span>Details</span><span>Date</span><span></span><span style="text-align:right">Time</span><span></span></div>
+    ${ts.length ? ts.map((t, i) => trackRow(t, i + 1)).join('') : '<div class="feat" style="padding:16px 12px;color:var(--muted)">No tracks in this category.</div>'}</div></section>`;
 }
 
 /** Order tracks so versions sit under their parent. A version is only nested when its parent is visible here and is itself top-level. */
@@ -310,12 +324,14 @@ function groupVersions(ts) {
   ts.forEach(t => { if (isChild(t)) return; out.push({ t, n: ++n, child: false }); (kids.get(t.id) || []).forEach(c => out.push({ t: c, n: '↳', child: true })); });
   return out;
 }
-function trackRow(t, n, child) {
+function trackRow(t, n) {
+  const te = tEra(t), ta = artist(t.artistId);
   const open = ui.openRows.has(t.id);
   const d = (t.altTitles || t.notes || t.fileName || t.source) ? '' : '';
-  return `<div class="row-wrap ${open ? 'open' : ''} ${child ? 'version' : ''}" data-wid="${t.id}"><div class="row ${t.fileKey ? '' : 'nofile'}" data-tid="${t.id}">
+  return `<div class="row-wrap ${open ? 'open' : ''}" data-wid="${t.id}"><div class="row ${t.fileKey ? '' : 'nofile'}" data-tid="${t.id}">
     <div><span class="num mono">${n}</span><button class="pbtn" data-play>${I.play}</button></div>
-    <div class="tcol"><div class="title"><span class="tt"${cstyle(t.color)}>${esc(t.title)}</span>${t.grail ? `<span class="star" title="Grail">${I.star}</span>` : ''}</div><div class="feat">${t.features ? 'feat. ' + esc(t.features) : '&nbsp;'}</div></div>
+    <div class="tcover">${img(te ? te.cover : ta?.image, (te?.title || ta?.name || '') + (te ? 'e' : ''))}</div>
+    <div class="tcol"><div class="title"><span class="tt"${cstyle(ttColor(t, te))}>${esc(t.title)}</span>${t.grail ? `<span class="star" title="Grail">${I.star}</span>` : ''}</div><div class="feat">${t.features ? 'feat. ' + esc(t.features) : '&nbsp;'}</div></div>
     <div class="badges">${t.version ? `<span class="badge v-tag">${esc(t.version)}</span>` : ''}${t.quality ? `<span class="badge q-${esc(t.quality)}">${esc(t.quality)}</span>` : ''}${t.type ? `<span class="badge t-tag">${esc(t.type)}</span>` : ''}</div>
     <div class="date mono">${esc(t.date || '')}</div>
     <button class="icon-btn" data-info title="Details">${I.info}</button>
@@ -337,7 +353,7 @@ function bindEras(app) {
     const em = $('[data-eramenu]', sec); if (em) em.onclick = ev => { ev.stopPropagation(); openMenu(em, eraMenuItems(era(em.dataset.eramenu))); };
     if (em) hd.oncontextmenu = ev => { ev.preventDefault(); openMenu({ x: ev.clientX, y: ev.clientY }, eraMenuItems(era(em.dataset.eramenu))); };
     const h = $('.era-head[data-era]', sec); if (h) {
-      h.addEventListener('mouseenter', () => { const e = era(h.dataset.era); dominant(e.cover, e.title + 'e').then(c => $('#artistView')?.style.setProperty('--accent', c)); });
+      h.addEventListener('mouseenter', () => { const e = era(h.dataset.era); dominant(e.cover, e.title + 'e').then(c => $('#artistView')?.style.setProperty('--glow', c)); });
     }
   });
   $$('.row', app).forEach(row => {
@@ -369,7 +385,7 @@ function trackMenuItems(t) {
   return [
     { label: 'Play next', fn: () => { queueInsertNext(t.id); } }, { label: 'Add to queue', fn: () => { queue.push(t.id); toast('Added to queue'); renderQueueIfOpen(); } },
     { label: 'Download', fn: () => downloadTrack(t) },
-    { label: 'Edit track', fn: () => trackForm(t) }, { label: 'Add version of this track', fn: () => trackForm({ artistId: t.artistId, eraId: t.eraId, parentId: t.parentId || t.id, title: t.title, bucket: t.bucket }) }, { label: t.grail ? 'Remove from Grails' : 'Mark as Grail', fn: () => { t.grail = !t.grail; save(); render(); } },
+    { label: 'Edit track', fn: () => trackForm(t) }, { label: 'Add version of this track', fn: () => trackForm({ artistId: t.artistId, eraId: t.eraId, title: t.title, bucket: t.bucket }) }, { label: t.grail ? 'Remove from Grails' : 'Mark as Grail', fn: () => { t.grail = !t.grail; save(); render(); } },
     { label: 'Delete track', danger: true, fn: () => deleteTrack(t) }];
 }
 function eraMenuItems(e) {
@@ -610,7 +626,7 @@ function trackForm(t) {
     <div class="field"><label>Type</label><select id="f_type">${opts(TYPES, t.type || '')}</select></div></div>
     <div class="two"><div class="field"><label>Leak date / recording year</label><input type="text" id="f_date" class="mono" value="${esc(t.date)}" placeholder="2019-04-12 or 2018"></div>
     <div class="field"><label>Duration (mm:ss)</label><input type="text" id="f_dur" class="mono" value="${t.duration ? fmt(t.duration) : ''}" placeholder="3:24"></div></div>
-    <div class="two"><div class="field"><label>Version of (parent track)</label><select id="f_parent">${parentOpts(t)}</select></div>
+    <div class="two">
     <div class="field"><label>Version label</label><input type="text" id="f_ver" value="${esc(t.version)}" placeholder="v1 Demo, v2 OG File, v3 Master"></div></div>
     <div class="field"><label>Alternate titles</label><input type="text" id="f_alt" value="${esc(t.altTitles)}"></div>
     <div class="field"><label>Source</label><input type="text" id="f_src" value="${esc(t.source)}" placeholder="Where it came from"></div>
@@ -630,7 +646,7 @@ function trackForm(t) {
     const title = $('#f_title', dr).value.trim(); if (!title) return toast('Title is required');
     const dm = $('#f_dur', dr).value.trim().match(/^(\d+):(\d{1,2})$/);
     const o = isNew ? { id: uid(), artistId: t.artistId } : t;
-    Object.assign(o, { title, color: getColor(dr, 'f_color'), features: $('#f_feat', dr).value.trim(), eraId: $('#f_era', dr).value || null, parentId: $('#f_parent', dr).value || null, version: $('#f_ver', dr).value.trim(), bucket: $('#f_bucket', dr).value, quality: $('#f_q', dr).value, type: $('#f_type', dr).value,
+    Object.assign(o, { title, color: getColor(dr, 'f_color'), features: $('#f_feat', dr).value.trim(), eraId: $('#f_era', dr).value || null, parentId: null, version: $('#f_ver', dr).value.trim(), bucket: $('#f_bucket', dr).value, quality: $('#f_q', dr).value, type: $('#f_type', dr).value,
       date: $('#f_date', dr).value.trim(), duration: dm ? +dm[1] * 60 + +dm[2] : (file ? o.duration : o.duration || null), altTitles: $('#f_alt', dr).value.trim(), source: $('#f_src', dr).value.trim(), notes: $('#f_notes', dr).value.trim(), grail: $('#f_grail', dr).checked });
     if (file) {
       $('#ok', dr).disabled = true; $('#ok', dr).textContent = 'Uploading…';
@@ -792,38 +808,66 @@ async function attachAudio(t, file) {
 }
 
 /* ───────────── Player ───────────── */
-const audio = new Audio(); audio.preload = 'auto';
+const mkAudio = () => { const a = new Audio(); a.preload = 'auto'; return a; };
+let audio = mkAudio(), spare = null, spareId = null, nextPick = null, fadeT = 0, bindAudio = () => { };
 let cur = null, queue = [], shuffle = false, loop = 'off', objUrl = null, history = [];
+const volNow = () => (+$('#vol').value || 0) / 100;
 
 function visibleIds() { const ids = $$('.row[data-tid]').map(r => r.dataset.tid); return ids; }
 function playFromList(id) { const ids = visibleIds(); queue = ids.includes(id) ? ids : [id]; history = []; playTrack(id); }
 function queueInsertNext(id) { const i = queue.indexOf(cur); queue = queue.filter(x => x !== id); queue.splice(queue.indexOf(cur) + 1 || 0, 0, id); toast('Playing next'); renderQueueIfOpen(); }
 
-async function playTrack(id) {
+/** Play a track. A preloaded `spare` element (gapless) is reused; xf > 0 crossfades from the current element over xf seconds. */
+async function playTrack(id, xf = 0) {
   const t = track(id); if (!t) return;
   if (!t.fileKey) { toast('No audio file attached to this track'); return; }
-  audio.src = t.fileKey; cur = id; // streamed from the server with Range support
-  audio.playbackRate = +$('#speed').value;
-  try { await audio.play(); } catch { }
+  const old = audio; let a;
+  if (spare && spareId === id) { a = spare; spare = null; }
+  else { if (spare) spare.removeAttribute('src'); spare = null; a = mkAudio(); a.src = t.fileKey; } // streamed from the server with Range support
+  old.onplay = old.onpause = old.onended = old.ontimeupdate = old.onloadedmetadata = old.onerror = null;
+  clearInterval(fadeT);
+  audio = a; bindAudio(a); cur = id; nextPick = null;
+  a.playbackRate = +$('#speed').value; a.muted = old.muted;
+  const target = volNow();
+  if (xf > 0 && !old.paused && old.src) {
+    a.volume = 0; const t0 = performance.now();
+    fadeT = setInterval(() => { const p = Math.min(1, (performance.now() - t0) / (xf * 1000)); a.volume = volNow() * p; old.volume = target * (1 - p); if (p >= 1) { clearInterval(fadeT); old.pause(); old.removeAttribute('src'); } }, 50);
+  } else { old.pause(); old.removeAttribute('src'); a.volume = target; }
+  if (a.readyState >= 1) a.onloadedmetadata && a.onloadedmetadata();
+  try { await a.play(); } catch { }
   updatePlayerMeta(); updatePlayingUI(); renderQueueIfOpen();
 }
 function stopPlayer() { audio.pause(); audio.removeAttribute('src'); cur = null; updatePlayerMeta(); updatePlayingUI(); }
 function togglePlay() { if (!cur) { const f = visibleIds().find(i => track(i)?.fileKey); if (f) playFromList(f); else toast('No playable tracks here'); return; } audio.paused ? audio.play() : audio.pause(); }
-function step(dir, auto) {
-  if (!cur) return;
-  if (auto && loop === 'one') { audio.currentTime = 0; audio.play(); return; }
-  const playable = queue.filter(i => track(i)?.fileKey);
-  if (!playable.length) return;
-  if (dir < 0) { if (audio.currentTime > 3 || !history.length) { audio.currentTime = 0; return; } return playTrack(history.pop()); }
+/** The track that follows the current one (cached so shuffle picks the same one that was preloaded). */
+function peekNext() {
+  if (nextPick && queue.includes(nextPick)) return nextPick;
+  const playable = queue.filter(i => track(i)?.fileKey); if (!playable.length) return null;
   let nxt;
   if (shuffle) { const pool = playable.filter(i => i !== cur); nxt = pool.length ? pool[Math.floor(Math.random() * pool.length)] : (loop !== 'off' ? cur : null); }
   else { const i = playable.indexOf(cur); nxt = playable[i + 1] ?? (loop === 'all' ? playable[0] : null); }
-  if (!nxt) { if (auto) { audio.pause(); audio.currentTime = 0; } return; }
+  return nextPick = nxt;
+}
+function step(dir, auto) {
+  if (!cur) return;
+  if (auto && loop === 'one') { audio.currentTime = 0; audio.play(); return; }
+  if (dir < 0) { if (audio.currentTime > 3 || !history.length) { audio.currentTime = 0; return; } return playTrack(history.pop()); }
+  const nxt = peekNext();
+  if (!nxt || (auto && !S().autoNext)) { if (auto) { audio.pause(); audio.currentTime = 0; } return; }
   history.push(cur); playTrack(nxt);
+}
+/** Called on every time update of the active element: preloads the next track (gapless) and starts a crossfade near the end. */
+function transitionTick() {
+  const d = audio.duration; if (!isFinite(d) || !d || loop === 'one') return;
+  const s = S(), rem = d - audio.currentTime;
+  if (rem > Math.max(20, s.crossfade + 5)) return;
+  const nxt = peekNext(); if (!nxt || nxt === cur) return;
+  if (s.gapless && !spare) { spare = mkAudio(); spareId = nxt; spare.src = track(nxt).fileKey; }
+  if (s.crossfade > 0 && s.autoNext && rem <= s.crossfade && rem > 0.25 && d > s.crossfade * 2) { history.push(cur); playTrack(nxt, s.crossfade); }
 }
 
 function updatePlayerMeta() {
-  const t = track(cur), a = t && artist(t.artistId), e = t && era(t.eraId);
+  const t = track(cur), a = t && artist(t.artistId), e = tEra(t);
   $('#plCover').innerHTML = t ? img(e ? e.cover : a?.image, (e?.title || a?.name || '') + (e ? 'e' : '')) : '';
   const ti = $('#plTitle'); ti.textContent = t ? t.title : 'Nothing playing';
   $('#plArtist').textContent = t ? (a?.name || '') + (t.features ? ' feat. ' + t.features : '') : 'Pick a track to start';
@@ -834,7 +878,7 @@ function updatePlayerMeta() {
 function updatePlayingUI() {
   const playing = cur && !audio.paused;
   $('#btnPlay').innerHTML = playing ? I.pause : I.play;
-  $$('.row').forEach(r => { const on = r.dataset.tid === cur; r.classList.toggle('playing', on); $('[data-play]', r) && ($('[data-play]', r).innerHTML = on && playing ? I.pause : I.play); });
+  $$('.row').forEach(r => { const on = r.dataset.tid === cur; const tt = $('.tt', r), tk = track(r.dataset.tid); if (tt && tk) tt.style.color = ttColor(tk) || ''; r.classList.toggle('playing', on); $('[data-play]', r) && ($('[data-play]', r).innerHTML = on && playing ? I.pause : I.play); });
 }
 const setRange = (el, p) => el.style.setProperty('--p', p + '%');
 function initPlayer() {
@@ -847,10 +891,13 @@ function initPlayer() {
   const sc = $('#scrub'); let drag = false;
   sc.oninput = () => { drag = true; setRange(sc, sc.value / 10); $('#tCur').textContent = fmt(sc.value / 1000 * (audio.duration || 0)); };
   sc.onchange = () => { if (audio.duration) audio.currentTime = sc.value / 1000 * audio.duration; drag = false; };
-  audio.ontimeupdate = () => { if (drag) return; const p = audio.duration ? audio.currentTime / audio.duration * 1000 : 0; sc.value = p; setRange(sc, p / 10); $('#tCur').textContent = fmt(audio.currentTime); };
-  audio.onloadedmetadata = () => { $('#tTot').textContent = fmt(audio.duration); const t = track(cur); if (t && !t.duration && isFinite(audio.duration)) { t.duration = audio.duration; save(); $$(`.row[data-tid="${t.id}"] .dur`).forEach(d => d.textContent = fmt(t.duration)); } };
-  audio.onplay = audio.onpause = updatePlayingUI; audio.onended = () => step(1, true);
-  audio.onerror = () => { if (cur) toast('Could not play this file'); };
+  bindAudio = a => {
+    a.ontimeupdate = () => { if (!drag) { const p = a.duration ? a.currentTime / a.duration * 1000 : 0; sc.value = p; setRange(sc, p / 10); $('#tCur').textContent = fmt(a.currentTime); } transitionTick(); };
+    a.onloadedmetadata = () => { $('#tTot').textContent = fmt(a.duration); const t = track(cur); if (t && !t.duration && isFinite(a.duration)) { t.duration = a.duration; save(); $$(`.row[data-tid="${t.id}"] .dur`).forEach(d => d.textContent = fmt(t.duration)); } };
+    a.onplay = a.onpause = updatePlayingUI; a.onended = () => step(1, true);
+    a.onerror = () => { if (cur) toast('Could not play this file'); };
+  };
+  bindAudio(audio);
   const sp = $('#speed'); sp.onchange = () => audio.playbackRate = +sp.value;
   const v = $('#vol'); const setVol = () => { audio.volume = v.value / 100; setRange(v, v.value); $('#btnMute').innerHTML = audio.muted || +v.value === 0 ? I.mute : I.vol; localStorage.lgVol = v.value; };
   v.oninput = () => { audio.muted = false; setVol(); }; v.value = localStorage.lgVol ?? 80; setVol();
@@ -869,7 +916,7 @@ function openQueue() {
 function drawQueue() {
   const el = $('#queueList'); if (!el) return;
   const items = queue.map(track).filter(Boolean);
-  el.innerHTML = items.length ? items.map(t => { const e = era(t.eraId), a = artist(t.artistId); return `<div class="queue-item ${t.id === cur ? 'cur' : ''}" data-id="${t.id}"><div class="cover">${img(e ? e.cover : a?.image, (e?.title || a?.name || '') + (e ? 'e' : ''))}</div><div><b>${esc(t.title)}</b><small>${esc(a?.name)}${e ? ' · ' + esc(e.title) : ''}</small></div><span class="mono" style="color:var(--muted)">${fmt(t.duration)}</span></div>`; }).join('')
+  el.innerHTML = items.length ? items.map(t => { const e = tEra(t), a = artist(t.artistId); return `<div class="queue-item ${t.id === cur ? 'cur' : ''}" data-id="${t.id}"><div class="cover">${img(e ? e.cover : a?.image, (e?.title || a?.name || '') + (e ? 'e' : ''))}</div><div><b>${esc(t.title)}</b><small>${esc(a?.name)}${e ? ' · ' + esc(e.title) : ''}</small></div><span class="mono" style="color:var(--muted)">${fmt(t.duration)}</span></div>`; }).join('')
     : '<div class="empty"><p>The queue is empty.<br>Play a track or use “Add to queue”.</p></div>';
   $$('.queue-item', el).forEach(q => q.onclick = () => { history.push(cur); playTrack(q.dataset.id); });
 }
@@ -891,10 +938,49 @@ function loadSample() {
   save(); render();
 }
 
+/* ───────────── Settings panel (liquid glass) ───────────── */
+function settingsHtml() {
+  const c = S();
+  const sw = (k, label, hint) => `<label class="srow"><span><b>${label}</b><small>${hint}</small></span><span class="switch"><input type="checkbox" data-set="${k}" ${c[k] ? 'checked' : ''}><i></i></span></label>`;
+  const seg = (v, label) => `<button type="button" data-color-mode="${v}" class="${c.colorMode === v ? 'on' : ''}">${label}</button>`;
+  return `<div class="sp-head"><b>Settings</b><button class="icon-btn" data-sp-close title="Close">✕</button></div>
+    <div class="sp-sec">Playback</div>
+    ${sw('gapless', 'Gapless playback', 'Preload the next track so it starts the moment one ends')}
+    ${sw('autoNext', 'Auto-play next track', 'Keep going through the list when a track finishes')}
+    <div class="srow col"><span><b>Crossfade</b><small>Blend into the next track near the end</small></span>
+      <span class="xfade"><input type="range" id="spXf" min="0" max="12" step="1" value="${c.crossfade}"><em id="spXfV">${c.crossfade ? c.crossfade + 's' : 'Off'}</em></span></div>
+    <div class="sp-sec">Interface</div>
+    <div class="srow col"><span><b>Track title color</b><small>Which color track names use</small></span>
+      <div class="seg">${seg('era', 'Era color')}${seg('track', 'Track color')}${seg('play', 'Era on play')}</div>
+      <small class="seg-hint" id="spHint">${{ era: 'Always the era’s color.', track: 'Whatever color you set on each track.', play: 'Track color, switching to the era’s color while it plays.' }[c.colorMode]}</small></div>`;
+}
+function closeSettings() { $('#settingsPanel')?.remove(); }
+function openSettings(btn) {
+  if ($('#settingsPanel')) return closeSettings();
+  const p = document.createElement('div'); p.id = 'settingsPanel'; p.className = 'sp-glass'; p.innerHTML = settingsHtml();
+  const r = btn.getBoundingClientRect();
+  p.style.top = Math.round(r.bottom + 10) + 'px'; p.style.left = Math.max(12, Math.min(Math.round(r.left - 8), innerWidth - 352)) + 'px';
+  document.body.appendChild(p);
+  p.addEventListener('click', e => {
+    if (e.target.closest('[data-sp-close]')) return closeSettings();
+    const m = e.target.closest('[data-color-mode]'); if (!m) return;
+    state.settings = { ...state.settings, colorMode: m.dataset.colorMode }; save(); updatePlayingUI();
+    $$('[data-color-mode]', p).forEach(b => b.classList.toggle('on', b === m));
+    $('#spHint', p).textContent = { era: 'Always the era’s color.', track: 'Whatever color you set on each track.', play: 'Track color, switching to the era’s color while it plays.' }[m.dataset.colorMode];
+  });
+  p.addEventListener('change', e => { const k = e.target.dataset.set; if (!k) return; state.settings = { ...state.settings, [k]: e.target.checked }; save(); });
+  p.addEventListener('input', e => { if (e.target.id !== 'spXf') return; const v = +e.target.value; state.settings = { ...state.settings, crossfade: v }; $('#spXfV', p).textContent = v ? v + 's' : 'Off'; saveTyping(); });
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-settings]');
+  if (b) { e.stopPropagation(); return openSettings(b); }
+  if (!e.target.closest('#settingsPanel')) closeSettings();
+});
+
 /* ───────────── Boot ───────────── */
 document.addEventListener('keydown', e => {
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-  if (e.key === 'Escape') { closeDrawer(); $('#menuRoot').innerHTML = ''; if (typing) document.activeElement.blur(); }
+  if (e.key === 'Escape') { closeSettings(); closeDrawer(); $('#menuRoot').innerHTML = ''; if (typing) document.activeElement.blur(); }
   else if (!typing && e.key === '/') { e.preventDefault(); const q = $('#q'); if (q) q.focus(); else { location.hash = '#/'; setTimeout(() => $('#q')?.focus(), 30); } }
   else if (!typing && e.code === 'Space') { e.preventDefault(); togglePlay(); }
 });
