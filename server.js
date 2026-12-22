@@ -60,20 +60,24 @@ function readBody(req, limit) {
 
 // Atomic JSON write (temp file + rename), serialized so concurrent saves can't interleave.
 let writing = Promise.resolve();
+// Run fn after all earlier writes. The caller sees fn's error, but the chain itself never stays rejected,
+// so one failed write (disk full, locked file) can't block every later save.
+const enqueue = fn => { const p = writing.then(fn); writing = p.catch(() => { }); return p; };
 const writeDB = text => {
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, text); fs.renameSync(tmp, DB_FILE);
 };
 // Optimistic concurrency: db.json carries `version`; a PUT must send the version it last loaded.
 // Check + write happen together inside the serialized chain so two tabs can't both pass the check.
-const currentVersion = () => { try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')).version || 1; } catch { return 1; } };
-const putState = j => (writing = writing.then(() => {
+// Only a missing file counts as a new library; an unreadable or corrupt one throws, so it is never overwritten.
+const currentVersion = () => fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')).version || 1 : 1;
+const putState = j => enqueue(() => {
   const cur = currentVersion();
   if (j.version !== cur) return { conflict: true, version: cur };
   j.version = cur + 1;
   writeDB(JSON.stringify(j, null, 2));
   return { ok: true, version: j.version };
-}));
+});
 
 // Resolve a "/files/<kind>/<name>" URL to a safe absolute path (or null).
 function filePath(url) {
@@ -87,7 +91,7 @@ function filePath(url) {
 // Runs inside the `writing` chain so it can't interleave with a state save, and skips files younger than
 // GRACE_MS: an upload lands on disk before the client's debounced save references it.
 const GRACE_MS = 10 * 60 * 1000;
-const cleanupUploads = dry => (writing = writing.then(() => {
+const cleanupUploads = dry => enqueue(() => {
   const db = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : {};
   const used = new Set();
   const walk = v => {
@@ -109,7 +113,7 @@ const cleanupUploads = dry => (writing = writing.then(() => {
     }
   }
   return { dryRun: !!dry, removed: removed.length, bytes, kept, files: removed };
-}));
+});
 
 function serveFile(req, res, file, cache) {
   fs.stat(file, (err, st) => {
@@ -125,6 +129,7 @@ function serveFile(req, res, file, cache) {
       return pipeline(fs.createReadStream(file, { start, end }), res, () => { });
     }
     res.writeHead(200, { ...base, 'Content-Length': st.size });
+    if (req.method === 'HEAD') return res.end();
     pipeline(fs.createReadStream(file), res, () => { });
   });
 }
@@ -134,7 +139,7 @@ const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; 
 const crcUpdate = (crc, buf) => { let c = ~crc; for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 255] ^ (c >>> 8); return ~c >>> 0; };
 const crcFile = file => new Promise((resolve, reject) => { let c = 0; fs.createReadStream(file).on('data', b => { c = crcUpdate(c, b); }).on('end', () => resolve(c)).on('error', reject); });
 
-const cleanName = (s, fallback = 'Untitled') => (String(s || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').replace(/[. ]+$/, '').trim().slice(0, 150)) || fallback;
+const cleanName = (s, fallback = 'Untitled') => (String(s || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').replace(/[. ]+$/, '').trim().match(/^.{0,150}/u)[0]) || fallback; // /u: never cut an emoji in half
 const disposition = name => `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 const trackFile = t => { const f = t && t.fileKey ? filePath(t.fileKey) : null; return f && fs.existsSync(f) ? f : null; };
 const trackName = t => cleanName(t.title) + (path.extname(t.fileKey || '').toLowerCase());
@@ -145,32 +150,53 @@ function uniqueName(used, name) {
 }
 
 async function sendZip(res, zipName, entries) { // entries: [{name: 'Folder/file.ext', file: absPath}]
-  const dosDT = d => ({ time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() });
+  // DOS dates only cover 1980–2107
+  const dosDT = d => d.getFullYear() < 1980 ? { time: 0, date: 33 } : ({ time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() });
   res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': disposition(zipName), 'Cache-Control': 'no-store' });
-  const write = buf => res.write(buf) ? null : new Promise(r => res.once('drain', r));
+  // Resolves when more can be written; rejects if the client has gone away.
+  const write = buf => new Promise((resolve, reject) => {
+    if (res.destroyed) return reject(new Error('Client disconnected'));
+    if (res.write(buf)) return resolve();
+    const done = () => { res.off('drain', done); res.off('close', done); res.destroyed ? reject(new Error('Client disconnected')) : resolve(); };
+    res.on('drain', done); res.on('close', done);
+  });
+  // Zip64: values that don't fit in 32 bits are written as 0xFFFFFFFF and moved to an extra field.
+  const MAX32 = 0xFFFFFFFF, cap = n => Math.min(n, MAX32);
+  const extra64 = vals => {
+    if (!vals.length) return Buffer.alloc(0);
+    const x = Buffer.alloc(4 + vals.length * 8); x.writeUInt16LE(1, 0); x.writeUInt16LE(vals.length * 8, 2);
+    vals.forEach((v, i) => x.writeBigUInt64LE(BigInt(v), 4 + i * 8)); return x;
+  };
   let offset = 0; const central = [];
   for (const e of entries) {
-    const st = fs.statSync(e.file), crc = await crcFile(e.file), { time, date } = dosDT(st.mtime), nm = Buffer.from(e.name, 'utf8');
+    if (res.destroyed) throw new Error('Client disconnected');
+    let st; try { st = fs.statSync(e.file); } catch { continue; } // deleted since the list was built
+    const x = extra64(st.size >= MAX32 ? [st.size, st.size] : []);
+    const crc = await crcFile(e.file), { time, date } = dosDT(st.mtime), nm = Buffer.from(e.name, 'utf8');
     const h = Buffer.alloc(30);
-    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0800, 6); h.writeUInt16LE(0, 8); h.writeUInt16LE(time, 10); h.writeUInt16LE(date, 12);
-    h.writeUInt32LE(crc, 14); h.writeUInt32LE(st.size, 18); h.writeUInt32LE(st.size, 22); h.writeUInt16LE(nm.length, 26); h.writeUInt16LE(0, 28);
-    await write(h); await write(nm);
-    await new Promise((resolve, reject) => {
-      const rs = fs.createReadStream(e.file);
-      rs.on('data', c => { if (!res.write(c)) { rs.pause(); res.once('drain', () => rs.resume()); } });
-      rs.on('end', resolve); rs.on('error', reject); res.on('close', () => rs.destroy());
-    });
-    central.push({ nm, crc, size: st.size, time, date, offset }); offset += 30 + nm.length + st.size;
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(x.length ? 45 : 20, 4); h.writeUInt16LE(0x0800, 6); h.writeUInt16LE(0, 8); h.writeUInt16LE(time, 10); h.writeUInt16LE(date, 12);
+    h.writeUInt32LE(crc, 14); h.writeUInt32LE(cap(st.size), 18); h.writeUInt32LE(cap(st.size), 22); h.writeUInt16LE(nm.length, 26); h.writeUInt16LE(x.length, 28);
+    await write(h); await write(nm); await write(x);
+    for await (const chunk of fs.createReadStream(e.file)) await write(chunk);
+    central.push({ nm, crc, size: st.size, time, date, offset }); offset += 30 + nm.length + x.length + st.size;
   }
   let cdSize = 0;
   for (const c of central) {
-    const h = Buffer.alloc(46);
-    h.writeUInt32LE(0x02014b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(20, 6); h.writeUInt16LE(0x0800, 8); h.writeUInt16LE(0, 10); h.writeUInt16LE(c.time, 12); h.writeUInt16LE(c.date, 14);
-    h.writeUInt32LE(c.crc, 16); h.writeUInt32LE(c.size, 20); h.writeUInt32LE(c.size, 24); h.writeUInt16LE(c.nm.length, 28); h.writeUInt32LE(c.offset, 42);
-    await write(h); await write(c.nm); cdSize += 46 + c.nm.length;
+    const h = Buffer.alloc(46), x = extra64([...(c.size >= MAX32 ? [c.size, c.size] : []), ...(c.offset >= MAX32 ? [c.offset] : [])]), ver = x.length ? 45 : 20;
+    h.writeUInt32LE(0x02014b50, 0); h.writeUInt16LE(ver, 4); h.writeUInt16LE(ver, 6); h.writeUInt16LE(0x0800, 8); h.writeUInt16LE(0, 10); h.writeUInt16LE(c.time, 12); h.writeUInt16LE(c.date, 14);
+    h.writeUInt32LE(c.crc, 16); h.writeUInt32LE(cap(c.size), 20); h.writeUInt32LE(cap(c.size), 24); h.writeUInt16LE(c.nm.length, 28); h.writeUInt16LE(x.length, 30); h.writeUInt32LE(cap(c.offset), 42);
+    await write(h); await write(c.nm); await write(x); cdSize += 46 + c.nm.length + x.length;
+  }
+  const count = Math.min(central.length, 0xFFFF);
+  if (count === 0xFFFF || offset >= MAX32 || cdSize >= MAX32) { // Zip64 end record + locator
+    const z = Buffer.alloc(76), n = BigInt(central.length);
+    z.writeUInt32LE(0x06064b50, 0); z.writeBigUInt64LE(44n, 4); z.writeUInt16LE(45, 12); z.writeUInt16LE(45, 14); z.writeBigUInt64LE(n, 24); z.writeBigUInt64LE(n, 32);
+    z.writeBigUInt64LE(BigInt(cdSize), 40); z.writeBigUInt64LE(BigInt(offset), 48);
+    z.writeUInt32LE(0x07064b50, 56); z.writeBigUInt64LE(BigInt(offset + cdSize), 64); z.writeUInt32LE(1, 72);
+    await write(z);
   }
   const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(central.length, 8); end.writeUInt16LE(central.length, 10); end.writeUInt32LE(cdSize, 12); end.writeUInt32LE(offset, 16);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(cap(cdSize), 12); end.writeUInt32LE(cap(offset), 16);
   res.end(end);
 }
 
@@ -213,7 +239,7 @@ async function handleBackup(u, res) {
   const stamp = new Date().toISOString().slice(0, 10), full = u.searchParams.get('mode') === 'full';
   // Snapshot db.json inside the write chain so a concurrent save can't tear it (and the zip's CRC stays valid).
   const snap = path.join(require('os').tmpdir(), `localgrid-db-${crypto.randomUUID()}.json`);
-  await (writing = writing.then(() => { if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, snap); else fs.writeFileSync(snap, '{}'); }));
+  await enqueue(() => { if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, snap); else fs.writeFileSync(snap, '{}'); });
   const cleanup = () => fs.unlink(snap, () => { });
   res.on('close', cleanup);
   if (!full) {
@@ -234,7 +260,7 @@ async function handleBackup(u, res) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const u = new URL(req.url, 'http://x'); const p = decodeURIComponent(u.pathname);
+    let u, p; try { u = new URL(req.url, 'http://x'); p = decodeURIComponent(u.pathname); } catch { return send(res, 400, { error: 'Bad URL' }); }
 
     if (TOKEN) {
       const ip = req.socket.remoteAddress || '';
@@ -260,8 +286,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/state' && req.method === 'PUT') {
       const body = (await readBody(req, 100 * 1024 * 1024)).toString('utf8');
-      const j = JSON.parse(body);
-      if (!Array.isArray(j.artists) || !Array.isArray(j.eras) || !Array.isArray(j.tracks)) return send(res, 400, { error: 'Invalid state' });
+      let j; try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'Invalid JSON' }); }
+      if (!j || !Array.isArray(j.artists) || !Array.isArray(j.eras) || !Array.isArray(j.tracks)) return send(res, 400, { error: 'Invalid state' });
       const r = await putState(j);
       if (r.conflict) return send(res, 409, { error: 'Version conflict', version: r.version });
       return send(res, 200, r);
@@ -301,7 +327,9 @@ const server = http.createServer(async (req, res) => {
     }
     send(res, 405, { error: 'Method not allowed' });
   } catch (e) {
-    console.error(e); if (!res.headersSent) send(res, 500, { error: e.message });
+    if (!res.destroyed) console.error(e);
+    // Once headers are out the only honest failure is to drop the connection; otherwise the client waits forever.
+    if (!res.headersSent) send(res, 500, { error: e.message }); else res.destroy();
   }
 });
 

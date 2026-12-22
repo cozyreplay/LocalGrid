@@ -21,6 +21,7 @@
       <button class="icon-btn" id="btnPrev" title="Previous"></button>
       <button class="play-main" id="btnPlay" title="Play / Pause (Space)"></button>
       <button class="icon-btn" id="btnNext" title="Next"></button>
+      <button class="icon-btn" id="btnFs" title="Full screen player" aria-label="Full screen player"></button>
     </div>
   </div>
   <div class="pl-scrub">
@@ -39,6 +40,24 @@
     <input type="range" id="vol" min="0" max="100" value="80">
   </div></div>
 </footer>
+
+<section id="fs" role="dialog" aria-label="Now playing" hidden>
+  <div id="fsBg" aria-hidden="true"></div>
+  <button class="icon-btn" id="fsClose" title="Close (Esc)" aria-label="Close full screen player"></button>
+  <div class="fs-in">
+    <div class="fs-cover" id="fsCover"></div>
+    <div class="fs-meta"><h2 id="fsTitle"></h2><div class="fs-artist" id="fsArtist"></div><div class="fs-era" id="fsEra"></div></div>
+    <div class="fs-scrub"><span class="mono" id="fsCur">0:00</span><input type="range" id="fsScrub" min="0" max="1000" value="0" step="1" aria-label="Seek"><span class="mono" id="fsTot">0:00</span></div>
+    <div class="fs-controls">
+      <button class="icon-btn fs-sm" id="fsShuffle" title="Shuffle"></button>
+      <button class="icon-btn" id="fsPrev" title="Previous"></button>
+      <button class="play-main" id="fsPlay" title="Play / Pause (Space)"></button>
+      <button class="icon-btn" id="fsNext" title="Next"></button>
+      <button class="icon-btn fs-sm" id="fsLoop" title="Loop"></button>
+    </div>
+    <div class="fs-extra"><button class="icon-btn" id="fsMute" title="Mute"></button><input type="range" id="fsVol" min="0" max="100" value="80" aria-label="Volume"><button class="icon-btn" id="fsQueue" title="Queue"></button></div>
+  </div>
+</section>
 
 <div id="drawerRoot"></div>
 <div id="menuRoot"></div>

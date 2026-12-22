@@ -23,7 +23,9 @@ A small, self-hosted web app for archiving music and tracking discographies. Bui
 
 - Artists, eras and tracks, organised as a discography
 - Upload audio and cover images, stored locally
+- Import whole folders at once, with artists, eras and covers taken from the folder structure
 - Built-in player with queue and history, with seeking support
+- Full screen player with a moving background made from the cover art
 - Backup and restore of your whole library
 - Optional access token for password protection
 

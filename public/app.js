@@ -21,6 +21,7 @@ const I = {
   search: '<svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>',
   grid: '<svg viewBox="0 0 24 24"><path d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z"/></svg>',
   dense: '<svg viewBox="0 0 24 24"><path d="M3 3h5v5H3zm6.5 0h5v5h-5zM16 3h5v5h-5zM3 9.5h5v5H3zm6.5 0h5v5h-5zm6.5 0h5v5h-5zM3 16h5v5H3zm6.5 0h5v5h-5zm6.5 0h5v5h-5z"/></svg>',
+  expand: '<svg viewBox="0 0 24 24"><path d="M4 4h6v2H6v4H4zm10 0h6v6h-2V6h-4zM4 14h2v4h4v2H4zm14 0h2v6h-6v-2h4z"/></svg>',
   chev: '<svg viewBox="0 0 24 24"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6z"/></svg>',
   star: '<svg viewBox="0 0 24 24"><path d="m12 17.3 6.2 3.7-1.6-7L22 9.2l-7.2-.6L12 2 9.2 8.6 2 9.2l5.5 4.8-1.7 7z"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg>',
@@ -50,27 +51,41 @@ async function loadState() {
   const r = await fetch('/api/state'); if (!r.ok) throw new Error('Could not load data');
   state = { ...state, ...(await r.json()) };
 }
-let saveT, saving = Promise.resolve();
+let saveT = 0, saving = Promise.resolve();
+let dirty = false, inflight = false, saveFailed = false, pendingDel = [];
 // save(): discrete actions (clicks, deletes, form submits) — near-instant. saveTyping(): for per-keystroke text inputs — longer debounce.
-const save = (ms = 150) => { clearTimeout(saveT); saveT = setTimeout(flush, ms); };
+const save = (ms = 150) => { dirty = true; clearTimeout(saveT); saveT = setTimeout(flush, ms); };
 const saveTyping = () => save(700);
 function flush() {
+  clearTimeout(saveT); saveT = 0;
   // Body is built when the request actually fires, so it carries the latest server version.
-  saving = saving.then(() => fetch('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state) })
-    .then(async r => {
+  saving = saving.then(async () => {
+    if (!dirty) return; // nothing changed: don't bump the version and make other tabs stale
+    dirty = false; inflight = true;
+    try {
+      const body = JSON.stringify(state);
+      const r = await fetch('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: fitsKeepalive(body) });
       if (r.status === 409) return toast('Archive updated in another tab—refresh to avoid overwriting.');
       if (!r.ok) throw new Error();
-      state.version = (await r.json()).version;
-    }).catch(() => toast('⚠ Failed to save to server')));
+      state.version = (await r.json()).version; saveFailed = false;
+      // The saved library no longer mentions these files, so they can really go now.
+      const gone = pendingDel.filter(u => !body.includes(u)); pendingDel = pendingDel.filter(u => body.includes(u));
+      gone.forEach(u => fetch('/api/file?url=' + encodeURIComponent(u), { method: 'DELETE' }).catch(() => { }));
+    } catch { dirty = saveFailed = true; toast('⚠ Failed to save to server'); }
+    finally { inflight = false; }
+  });
   return saving;
 }
+/** Browsers let a request outlive the page only if its body is under 64 KB. */
+const fitsKeepalive = body => new Blob([body]).size < 60000;
 /** Upload a File/Blob to the server; resolves to its URL (e.g. /files/audio/<uuid>.mp3). */
 async function uploadFile(kind, blob, name = '') {
   const ext = (name.match(/\.([a-z0-9]{1,8})$/i) || [, kind === 'images' ? 'jpg' : ''])[1];
   const r = await fetch(`/api/upload?kind=${kind}&ext=${encodeURIComponent(ext)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
   if (!r.ok) throw new Error('Upload failed'); return (await r.json()).url;
 }
-const delFile = url => url && url.startsWith('/files/') ? fetch('/api/file?url=' + encodeURIComponent(url), { method: 'DELETE' }).catch(() => { }) : Promise.resolve();
+/** Delete an upload once a save that no longer references it has succeeded (see flush). Deleting right away would lose the file if that save is rejected. Call save() after. */
+const delFile = url => { if (url && url.startsWith('/files/')) pendingDel.push(url); };
 
 /* ───────────── Helpers ───────────── */
 const artist = id => state.artists.find(a => a.id === id);
@@ -81,7 +96,7 @@ const track = id => state.tracks.find(t => t.id === id);
 const fmt = s => { if (!isFinite(s) || s == null) return '–:––'; s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const hue = str => { let h = 0; for (const c of str || '') h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 const placeholder = (name, sq = true) => {
-  const h = hue(name), ini = (name || '?').split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
+  const h = hue(name), ini = (name || '?').split(/\s+/).map(w => [...w][0] || '').slice(0, 2).join('').toUpperCase(); // by code point: half an emoji makes encodeURIComponent throw
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='hsl(${h},55%,38%)'/><stop offset='1' stop-color='hsl(${(h + 50) % 360},60%,20%)'/></linearGradient></defs><rect width='200' height='200' fill='url(#g)'/><text x='100' y='122' font-family='Arial' font-weight='800' font-size='72' fill='rgba(255,255,255,.75)' text-anchor='middle'>${esc(ini)}</text></svg>`;
   return 'data:image/svg+xml,' + encodeURIComponent(svg);
 };
@@ -105,7 +120,10 @@ function readImage(file, max = 640) {
       im.onload = () => {
         const sc = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement('canvas');
         c.width = Math.round(im.width * sc); c.height = Math.round(im.height * sc);
-        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); c.toBlob(b => b ? res(b) : rej(new Error('encode')), 'image/jpeg', .86);
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); 
+        let type = 'image/jpeg'; // JPEG has no transparency, so see-through PNGs would turn black
+        if (file.type === 'image/png') { const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] < 255) { type = 'image/png'; break; } }
+        c.toBlob(b => b ? res(b) : rej(new Error('encode')), type, .86);
       };
       im.onerror = rej; im.src = fr.result;
     };
@@ -172,13 +190,15 @@ function openMenu(anchor, items) {
     m.style.left = Math.max(8, Math.min(r.right - m.offsetWidth, innerWidth - m.offsetWidth - 8)) + 'px';
   }
   m.onclick = e => { const b = e.target.closest('button'); if (b) { root.innerHTML = ''; items[b.dataset.i].fn(); } };
-  setTimeout(() => document.addEventListener('click', () => root.innerHTML = '', { once: true }), 0);
+  document.removeEventListener('click', closeMenu); // a listener left by an earlier menu would close this one at once
+  setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0);
 }
+const closeMenu = () => { $('#menuRoot').innerHTML = ''; };
 
 /* ───────────── Router + views ───────────── */
 const ui = { q: '', tab: 'all', openEras: new Set(), openRows: new Set() };
 const route = () => { const m = location.hash.match(/^#\/artist\/(.+)$/); return m ? { name: 'artist', id: m[1] } : { name: 'home' }; };
-window.addEventListener('hashchange', () => { ui.tab = 'all'; ui.openRows.clear(); window.scrollTo(0, 0); render(); });
+window.addEventListener('hashchange', () => { closeFs(); ui.tab = 'all'; ui.openRows.clear(); window.scrollTo(0, 0); render(); });
 
 function topbar(extra = '') {
   return `<div class="topbar glass">
@@ -208,7 +228,8 @@ function renderHome(app) {
     ${topbar(`<div class="search">${I.search}<input type="search" id="q" placeholder="Search artists…" value="${esc(ui.q)}" autocomplete="off"><kbd>/</kbd></div>
       <button class="icon-btn" id="densityBtn" title="Toggle grid density">${state.settings.compact ? I.dense : I.grid}</button>
       <button class="btn" id="backupBtn" title="Download a backup of your archive">Export Backup</button>
-      <button class="btn" id="cleanBtn"title="Delete uploaded files no longer used by any artist or track">Clean unused files</button>
+      <button class="btn" id="cleanBtn" title="Delete uploaded files no longer used by any artist or track">Clean unused files</button>
+      <button class="btn" id="folderImp">Import Folders</button>
       <button class="btn" id="csvImp">Import CSV</button>
       <button class="btn primary" id="addArtist">${I.plus} Add Artist</button>`)}
     <div class="page">
@@ -225,6 +246,7 @@ function renderHome(app) {
 }
 function bindHomeCommon() {
   $('#addArtist').onclick = () => artistForm();
+  $('#folderImp').onclick = () => folderForm();
   $('#csvImp').onclick = () => csvForm();
   $('#addArtist2') && ($('#addArtist2').onclick = () => artistForm());
   $('#sample') && ($('#sample').onclick = loadSample);
@@ -235,10 +257,11 @@ function bindHomeCommon() {
     try {
       await flush(); // make sure the server's db.json includes the latest edits before scanning
       const mb = n => (n / 1048576).toFixed(1) + ' MB';
-      const dry = await (await fetch('/api/cleanup?dry=1', { method: 'POST' })).json();
+      const post = async url => { const r = await fetch(url, { method: 'POST' }); if (!r.ok) throw new Error(); return r.json(); };
+      const dry = await post('/api/cleanup?dry=1');
       if (!dry.removed) return toast('No unused files found');
       if (!confirm(`Permanently delete ${dry.removed} unused file(s), freeing ${mb(dry.bytes)}?`)) return;
-      const r = await (await fetch('/api/cleanup', { method: 'POST' })).json();
+      const r = await post('/api/cleanup');
       toast(`Deleted ${r.removed} unused file(s), freed ${mb(r.bytes)}`);
     } catch { toast('Cleanup failed'); }
   };
@@ -277,7 +300,7 @@ function renderArtist(app, a) {
       <div><div class="kicker">Artist archive</div><h1${cstyle(a.color)}>${esc(a.name)}</h1>
         <div class="stats"><div><b>${s.tracks}</b><span>Total tracks</span></div><div><b>${s.eras}</b><span>Eras</span></div><div><b>${s.unreleased}</b><span>Unreleased</span></div></div>
         ${a.bio ? `<p class="bio">${esc(a.bio)}</p>` : ''}
-        <div class="actions"><button class="btn primary" id="addEra">${I.plus} Add Era</button><button class="btn" id="addTrack">${I.plus} Add Track</button><button class="btn" id="batch">Batch Upload</button><button class="btn" id="csvImp">Import CSV</button><button class="btn" id="editArtist">Edit Artist</button><button class="btn" id="dlArtist">Download</button></div>
+        <div class="actions"><button class="btn primary" id="addEra">${I.plus} Add Era</button><button class="btn" id="addTrack">${I.plus} Add Track</button><button class="btn" id="batch">Batch Upload</button><button class="btn" id="folderImp">Import Folders</button><button class="btn" id="csvImp">Import CSV</button><button class="btn" id="editArtist">Edit Artist</button><button class="btn" id="dlArtist">Download</button></div>
       </div></section>
     <nav class="tabs glass" id="tabs">${TABS.map(([k, l]) => `<button class="tab ${ui.tab === k ? 'active' : ''}" data-tab="${k}">${l}<small>${filterTracks(all, k).length}</small></button>`).join('')}</nav>
     <div class="page" id="eras">${shown.length ? shown.map(g => eraSection(g.e, g.ts, a)).join('') :
@@ -291,6 +314,7 @@ function renderArtist(app, a) {
   $('#addEra').onclick = () => eraForm(a.id);
   $('#addTrack').onclick = () => trackForm({ artistId: a.id });
   $('#batch').onclick = () => batchForm(a.id);
+  $('#folderImp').onclick = () => folderForm(a.id);
   $('#csvImp').onclick = () => csvForm(a.id);
   $('#editArtist').onclick = () => artistForm(a);
   $('#dlArtist').onclick = () => downloadArtist(a);
@@ -358,7 +382,7 @@ function bindEras(app) {
   });
   $$('.row', app).forEach(row => {
     const t = track(row.dataset.tid);
-    row.ondblclick = () => playFromList(t.id);
+    row.ondblclick = ev => { if (!ev.target.closest('button, .detail')) playFromList(t.id); };
     $('[data-play]', row).onclick = () => (cur === t.id ? togglePlay() : playFromList(t.id));
     $('[data-info]', row).onclick = () => { ui.openRows.has(t.id) ? ui.openRows.delete(t.id) : ui.openRows.add(t.id); const w = row.parentElement; w.classList.toggle('open'); const ex = $('.detail', w); if (ex) ex.remove(); else w.insertAdjacentHTML('beforeend', trackDetail(t)); };
     $('[data-menu]', row).onclick = ev => { ev.stopPropagation(); openMenu(ev.currentTarget, trackMenuItems(t)); };
@@ -370,7 +394,8 @@ function bindEras(app) {
 }
 
 /* ───────────── Downloads ───────────── */
-function download(query) {
+async function download(query) {
+  await flush(); // the server names and finds files from its saved copy
   const a = document.createElement('a'); a.href = '/api/download?' + query; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
 }
 function backup(mode) {
@@ -399,7 +424,8 @@ function eraMenuItems(e) {
 async function deleteTrack(t) {
   if (!confirm(`Delete "${t.title}"?`)) return;
   if (cur === t.id) stopPlayer();
-  if (t.fileKey) await delFile(t.fileKey);
+  if (spareId === t.id) dropSpare();
+  delFile(t.fileKey);
   state.tracks.forEach(x => { if (x.parentId === t.id) x.parentId = null; });
   state.tracks = state.tracks.filter(x => x.id !== t.id); queue = queue.filter(i => i !== t.id); save(); render();
 }
@@ -407,15 +433,15 @@ async function deleteEra(e) {
   const n = state.tracks.filter(t => t.eraId === e.id).length;
   if (!confirm(`Delete era "${e.title}"? ${n ? n + ' track(s) will become Unsorted.' : ''}`)) return;
   state.tracks.forEach(t => { if (t.eraId === e.id) t.eraId = null; });
-  await delFile(e.cover); state.eras = state.eras.filter(x => x.id !== e.id); save(); render();
+  delFile(e.cover); state.eras = state.eras.filter(x => x.id !== e.id); save(); render();
 }
 async function deleteArtist(a) {
   if (!confirm(`Delete "${a.name}" and ALL their eras and tracks (including stored audio)?`)) return;
-  for (const t of state.tracks.filter(t => t.artistId === a.id)) { if (t.fileKey) await delFile(t.fileKey); if (cur === t.id) stopPlayer(); }
-  for (const e of state.eras.filter(e => e.artistId === a.id)) await delFile(e.cover);
-  await delFile(a.image); await delFile(a.banner);
+  for (const t of state.tracks.filter(t => t.artistId === a.id)) { delFile(t.fileKey); if (cur === t.id) stopPlayer(); if (spareId === t.id) dropSpare(); }
+  for (const e of state.eras.filter(e => e.artistId === a.id)) delFile(e.cover);
+  delFile(a.image); delFile(a.banner);
   state.tracks = state.tracks.filter(t => t.artistId !== a.id); state.eras = state.eras.filter(e => e.artistId !== a.id);
-  state.artists = state.artists.filter(x => x.id !== a.id); save(); closeDrawer(); location.hash = '#/'; render();
+  state.artists = state.artists.filter(x => x.id !== a.id); queue = queue.filter(track); save(); closeDrawer(); location.hash = '#/'; render();
 }
 
 /* ───────────── Forms ───────────── */
@@ -443,18 +469,23 @@ function wireImage(dr, name, setter) {
   const el = $(`#${name}Drop`, dr);
   const handler = async files => {
     const f = files.find(f => f.type.startsWith('image/')); if (!f) return toast('That is not an image');
-    const blob = await readImage(f, name === 'bn' ? 1920 : 640); setter(blob); const url = URL.createObjectURL(blob);
-    if ($('img', el)) $('img', el).src = url;
-    else { el.classList.add('has'); el.innerHTML = `<img src="${url}"><input type="file" accept="image/*">`; makeDrop(el, $('input', el), handler); }
+    let blob; try { blob = await readImage(f, name === 'bn' ? 1920 : 640); } catch { return toast('Could not read that image'); }
+    setter(blob); const url = URL.createObjectURL(blob);
+    let im = $('img', el);
+    if (!im) { // swap the hint text for a preview; keep the input so its listeners aren't bound twice
+      [...el.childNodes].forEach(n => { if (n.nodeName !== 'INPUT') n.remove(); });
+      im = document.createElement('img'); el.prepend(im); el.classList.add('has');
+    }
+    im.src = url; im.style.opacity = '';
   };
   makeDrop(el, $('input', el), handler);
 }
 /** Upload a pending image blob (if any), replacing and deleting the old file. */
 async function commitImage(blob, oldUrl) {
   if (!blob) return oldUrl;
-  if (blob === 'clear') { await delFile(oldUrl); return ''; }
-  const ext = { 'image/gif': 'gif', 'image/webp': 'webp' }[blob.type] || 'jpg';
-  const url = await uploadFile('images', blob, 'x.' + ext); await delFile(oldUrl); return url;
+  if (blob === 'clear') { delFile(oldUrl); return ''; }
+  const ext = { 'image/gif': 'gif', 'image/webp': 'webp', 'image/png': 'png' }[blob.type] || 'jpg';
+  const url = await uploadFile('images', blob, 'x.' + ext); delFile(oldUrl); return url;
 }
 
 function artistForm(a) {
@@ -474,7 +505,9 @@ function artistForm(a) {
   $('#ok', dr).onclick = async () => {
     const name = $('#f_name', dr).value.trim(); if (!name) return toast('Name is required');
     $('#ok', dr).disabled = true;
-    let img, bn; try { img = await commitImage(pending, image); bn = await commitImage(pendingBn, banner); } catch { $('#ok', dr).disabled = false; return toast('Image upload failed'); }
+    let img, bn; const discard = () => { if (img && img !== image) delFile(img); if (bn && bn !== banner) delFile(bn); save(); };
+    try { img = await commitImage(pending, image); bn = await commitImage(pendingBn, banner); } catch { discard(); $('#ok', dr).disabled = false; return toast('Image upload failed'); }
+    if (!dr.isConnected) return discard(); // cancelled while uploading
     const o = a || { id: uid() }; Object.assign(o, { name, bio: $('#f_bio', dr).value.trim(), image: img, banner: bn, color: getColor(dr, 'f_color') });
     if (!a) state.artists.push(o); save(); closeDrawer(); if (!a) location.hash = '#/artist/' + o.id; else render();
   };
@@ -496,6 +529,7 @@ function eraForm(artistId, e) {
     const title = $('#f_title', dr).value.trim(); if (!title) return toast('Title is required');
     $('#ok', dr).disabled = true;
     let cv; try { cv = await commitImage(pending, cover); } catch { $('#ok', dr).disabled = false; return toast('Image upload failed'); }
+    if (!dr.isConnected) { if (cv && cv !== cover) delFile(cv); return save(); } // cancelled while uploading
     const o = e || { id: uid(), artistId };
     Object.assign(o, { title, color: getColor(dr, 'f_color'), cover: cv, yearStart: +$('#f_ys', dr).value || null, yearEnd: +$('#f_ye', dr).value || null, notes: $('#f_notes', dr).value.trim() });
     if (!e) state.eras.push(o); save(); closeDrawer(); render();
@@ -506,7 +540,7 @@ const opts = (arr, sel) => arr.map(v => { const [val, lab] = Array.isArray(v) ? 
 const eraOpts = (artistId, sel) => `<option value="">— Unsorted —</option>` + state.eras.filter(e => e.artistId === artistId).sort((a, b) => (a.yearStart || 9999) - (b.yearStart || 9999)).map(e => `<option value="${e.id}" ${e.id === sel ? 'selected' : ''}>${esc(e.title)}</option>`).join('');
 const probeDuration = file => new Promise(res => {
   const a = new Audio(), u = URL.createObjectURL(file); a.preload = 'metadata';
-  a.onloadedmetadata = () => { res(a.duration); URL.revokeObjectURL(u); }; a.onerror = () => { res(null); URL.revokeObjectURL(u); }; a.src = u;
+  a.onloadedmetadata = () => { res(isFinite(a.duration) ? a.duration : null); URL.revokeObjectURL(u); }; a.onerror = () => { res(null); URL.revokeObjectURL(u); }; a.src = u;
 });
 const stripExt = n => n.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').replace(/^\d+[\s.\-]+/, '').trim();
 
@@ -568,7 +602,7 @@ async function readID3v1(file) {
   if (file.size < 128) return null;
   const b = await readBuf(file, file.size - 128, file.size);
   if (b[0] !== 0x54 || b[1] !== 0x41 || b[2] !== 0x47) return null;
-  const f = (a, z) => decodeText(b.subarray(a, z), 0);
+  const f = (a, z) => decodeText(b.subarray(a, z), 0).split('\0')[0].trim(); // ID3v1.1 hides the track number after a NUL
   return { title: f(3, 33), artist: f(33, 63), year: f(93, 97), comment: f(97, 127) };
 }
 async function readFlac(file) {
@@ -644,15 +678,20 @@ function trackForm(t) {
   $('[data-close2]', dr).onclick = closeDrawer; wireColor(dr, 'f_color'); $('#f_title', dr).focus();
   $('#ok', dr).onclick = async () => {
     const title = $('#f_title', dr).value.trim(); if (!title) return toast('Title is required');
-    const dm = $('#f_dur', dr).value.trim().match(/^(\d+):(\d{1,2})$/);
-    const o = isNew ? { id: uid(), artistId: t.artistId } : t;
-    Object.assign(o, { title, color: getColor(dr, 'f_color'), features: $('#f_feat', dr).value.trim(), eraId: $('#f_era', dr).value || null, parentId: null, version: $('#f_ver', dr).value.trim(), bucket: $('#f_bucket', dr).value, quality: $('#f_q', dr).value, type: $('#f_type', dr).value,
-      date: $('#f_date', dr).value.trim(), duration: dm ? +dm[1] * 60 + +dm[2] : (file ? o.duration : o.duration || null), altTitles: $('#f_alt', dr).value.trim(), source: $('#f_src', dr).value.trim(), notes: $('#f_notes', dr).value.trim(), grail: $('#f_grail', dr).checked });
+    const ds = $('#f_dur', dr).value.trim(), dm = ds.match(/^(\d+):([0-5]?\d)$/);
+    if (ds && !dm) return toast('Duration should look like 3:24');
+    // Upload first: a failed or cancelled upload must not leave half-applied edits on the track.
+    let url = '';
     if (file) {
       $('#ok', dr).disabled = true; $('#ok', dr).textContent = 'Uploading…';
-      try { const url = await uploadFile('audio', file, file.name); await delFile(o.fileKey); o.fileKey = url; o.fileName = file.name; o.size = file.size; o.mime = file.type; }
+      try { url = await uploadFile('audio', file, file.name); }
       catch { $('#ok', dr).disabled = false; $('#ok', dr).textContent = 'Save'; return toast('Audio upload failed'); }
+      if (!dr.isConnected) { delFile(url); return save(); }
     }
+    const o = isNew ? { id: uid(), artistId: t.artistId } : t;
+    Object.assign(o, { title, color: getColor(dr, 'f_color'), features: $('#f_feat', dr).value.trim(), eraId: $('#f_era', dr).value || null, parentId: null, version: $('#f_ver', dr).value.trim(), bucket: $('#f_bucket', dr).value, quality: $('#f_q', dr).value, type: $('#f_type', dr).value,
+      date: $('#f_date', dr).value.trim(), duration: dm ? +dm[1] * 60 + +dm[2] : null, altTitles: $('#f_alt', dr).value.trim(), source: $('#f_src', dr).value.trim(), notes: $('#f_notes', dr).value.trim(), grail: $('#f_grail', dr).checked });
+    if (url) setAudioFile(o, url, file);
     if (isNew) state.tracks.push(o); save(); closeDrawer(); render(); if (cur === o.id) updatePlayerMeta();
   };
 }
@@ -709,8 +748,152 @@ function batchForm(artistId, eraId = '') {
       $('#ok', dr).textContent = `Uploading ${++done}/${rows.length}…`;
       state.tracks.push({ id: uid(), artistId: aid, eraId: eid, bucket, title: r.title.trim() || stripExt(r.file.name), features: r.features, quality: r.quality, type: r.type, date: r.date, notes: r.notes || '',
         duration: r.duration, fileKey: k, fileName: r.file.name, size: r.file.size, mime: r.file.type, grail: false });
+      save(); // as we go, so closing the tab halfway keeps what was uploaded
     }
-    save(); toast(`Imported ${done} track(s)`); closeDrawer(); if (route().id !== aid) location.hash = '#/artist/' + aid; else render();
+    toast(`Imported ${done} track(s)`); if (!dr.isConnected) return render(); closeDrawer(); if (route().id !== aid) location.hash = '#/artist/' + aid; else render();
+  };
+}
+
+/* ───────────── Folder import ───────────── */
+const AUDIO_RE = /\.(mp3|flac|wav|m4a|ogg|aac|opus|aiff?)$/i, IMAGE_RE = /\.(jpe?g|png|gif|webp)$/i;
+/** Every file under dropped folders, as {file, path}. Must be called synchronously from the drop event. */
+function droppedFiles(dt) {
+  const entries = [...dt.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean), out = [];
+  const walk = async en => {
+    if (en.isFile) return out.push({ file: await new Promise((ok, no) => en.file(ok, no)), path: en.fullPath.replace(/^\//, '') });
+    const rd = en.createReader();
+    for (;;) { // readEntries returns at most 100 at a time
+      const list = await new Promise((ok, no) => rd.readEntries(ok, no)); if (!list.length) return;
+      for (const e of list) await walk(e);
+    }
+  };
+  return (async () => { for (const e of entries) await walk(e); return out; })();
+}
+/** "2019 - Title" / "Title (2019)" → {title, year} */
+function parseEraFolder(name) {
+  const s = name.replace(/_+/g, ' ').trim();
+  let m = s.match(/^((?:19|20)\d\d)\s*[-–—.]\s*(.+)$/); if (m) return { title: m[2].trim(), year: +m[1] };
+  m = s.match(/^(.+?)\s*[[(]((?:19|20)\d\d)[\])]$/); if (m) return { title: m[1].trim(), year: +m[2] };
+  return { title: s, year: null };
+}
+/**
+ * Sort {file, path} items into one group per artist + era folder. mode: era | artist | library | auto (decided per selected folder).
+ * Disc folders (CD1, Disc 2) and anything nested below an era folder count as part of that era.
+ */
+function groupFolders(items, mode, fixedArtist) {
+  const known = n => state.artists.some(a => a.name.toLowerCase() === n.toLowerCase());
+  const dirsOf = it => it.path.split('/').slice(0, -1).filter((d, i) => !i || !/^(cd|dis[ck])[\s_-]*\d+$/i.test(d));
+  const depth = {}; items.forEach(it => { if (AUDIO_RE.test(it.path)) { const d = dirsOf(it); depth[d[0]] = Math.max(depth[d[0]] || 0, d.length); } });
+  const modeOf = root => mode !== 'auto' ? mode : known(root) ? 'artist' : depth[root] <= 1 ? 'era' : depth[root] === 2 || fixedArtist ? 'artist' : 'library';
+  const groups = new Map();
+  for (const it of [...items].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }))) {
+    const d = dirsOf(it), m = d.length ? modeOf(d[0]) : 'era';
+    const [an, en] = m === 'era' ? ['', d[0]] : m === 'artist' ? [d[0], d[1]] : [d[1], d[2]];
+    const key = JSON.stringify([m, an || '', en || '', m === 'library' ? d[0] : '']);
+    if (!groups.has(key)) { const e = parseEraFolder(en || ''); groups.set(key, { key, on: true, artist: m === 'library' ? an || '' : fixedArtist || an || '', era: e.title, year: e.year, audio: [], images: [] }); }
+    groups.get(key)[AUDIO_RE.test(it.path) ? 'audio' : 'images'].push(it);
+  }
+  // Without audio, only an artist-level picture is of any use
+  return [...groups.values()].filter(g => g.audio.length || (g.artist && !g.era && g.images.length));
+}
+const bestImage = (images, re) => (images.find(i => re.test(i.file.name)) || images[0])?.file;
+
+function folderForm(artistId = '') {
+  const fixed = artist(artistId)?.name || ''; let items = [], groups = [], busy = false; const edits = {};
+  const dr = openDrawer({ title: 'Import Folders', cls: 'wide', body: `
+    <p style="color:var(--muted);margin:0">Add one or more folders, including everything inside them. Folder names become artists and eras, and pictures become covers. Check the result below before importing.</p>
+    <div class="drop" id="dDrop">Drop one or more folders here, or click to choose a folder.<br><small>Click again to add more folders.</small><input type="file" webkitdirectory multiple></div>
+    <div class="two"><div class="field"><label>Folder layout</label><select id="d_mode">${opts([['auto', 'Detect automatically'], ['era', 'Each folder is an era / album'], ['artist', 'Each folder is an artist (Artist / Era / tracks)'], ['library', 'Each folder is a library (Library / Artist / Era / tracks)']], 'auto')}</select></div>
+    <div class="field"><label>Category</label><select id="d_bucket">${opts(BUCKETS, 'unreleased')}</select></div></div>
+    <datalist id="d_artists">${state.artists.map(a => `<option value="${esc(a.name)}">`).join('')}</datalist>
+    <div id="dTable"></div>`,
+    footer: `<span id="dCount" style="margin-right:auto;color:var(--muted);align-self:center"></span><button class="btn" data-close2>Cancel</button><button class="btn primary" id="ok" disabled>Import</button>` });
+  const count = () => {
+    const on = groups.filter(g => g.on), n = on.reduce((s, g) => s + g.audio.length, 0);
+    $('#dCount', dr).textContent = groups.length ? `${n} track(s) from ${on.length} folder(s)` : ''; $('#ok', dr).disabled = busy || !on.length;
+  };
+  const draw = () => {
+    groups = groupFolders(items, $('#d_mode', dr).value, fixed).map(g => Object.assign(g, edits[g.key]));
+    $('#dTable', dr).innerHTML = groups.length ? `<table class="btable"><thead><tr><th></th><th>Artist</th><th>Era (blank = Unsorted)</th><th>Contents</th></tr></thead><tbody>${groups.map((g, i) => `<tr data-i="${i}">
+      <td><input type="checkbox" data-k="on" ${g.on ? 'checked' : ''}></td><td><input type="text" data-k="artist" list="d_artists" value="${esc(g.artist)}" placeholder="Artist name"></td>
+      <td><input type="text" data-k="era" value="${esc(g.era)}"></td><td style="color:var(--muted)">${g.audio.length} track(s)${g.images.length ? ' · image' : ''}${g.year ? ' · ' + g.year : ''}</td></tr>`).join('')}</tbody></table>` : '';
+    $$('tr[data-i]', dr).forEach(tr => { const g = groups[tr.dataset.i];
+      $$('[data-k]', tr).forEach(inp => inp.oninput = () => { const k = inp.dataset.k, v = k === 'on' ? inp.checked : inp.value; g[k] = v; edits[g.key] = { ...edits[g.key], [k]: v }; count(); }); });
+    count();
+  };
+  const add = async list => {
+    if (busy) return;
+    const id = x => `${x.path}|${x.file.size}|${x.file.lastModified}`, seen = new Set(items.map(id));
+    const fresh = list.filter(x => !x.file.name.startsWith('.') && x.file.size && (AUDIO_RE.test(x.path) || IMAGE_RE.test(x.path)) && !seen.has(id(x)));
+    if (!fresh.some(x => AUDIO_RE.test(x.path))) toast(list.length ? 'No new audio files in there' : 'That folder is empty');
+    items.push(...fresh); draw();
+    // An album folder on its own doesn't name its artist: take it from the first track's tags
+    for (const g of groups.filter(g => !g.artist && g.audio.length)) {
+      const name = (await readTags(g.audio[0].file))?.artist;
+      if (name && !edits[g.key]?.artist) edits[g.key] = { ...edits[g.key], artist: name };
+    }
+    if (dr.isConnected && !busy && !$('#dTable', dr).contains(document.activeElement)) draw();
+  };
+  const el = $('#dDrop', dr), input = $('input', el);
+  el.onclick = e => { if (e.target !== input && !busy) input.click(); };
+  input.onchange = () => { const list = [...input.files].map(f => ({ file: f, path: f.webkitRelativePath || f.name })); input.value = ''; add(list); };
+  el.ondragenter = el.ondragover = e => { e.preventDefault(); el.classList.add('over'); };
+  el.ondragleave = () => el.classList.remove('over');
+  el.ondrop = async e => { e.preventDefault(); el.classList.remove('over'); try { await add(await droppedFiles(e.dataTransfer)); } catch { toast('Could not read that folder'); } };
+  $('#d_mode', dr).onchange = draw;
+  $('[data-close2]', dr).onclick = closeDrawer;
+
+  $('#ok', dr).onclick = async () => {
+    const todo = groups.filter(g => g.on).sort((a, b) => !a.audio.length - !b.audio.length); // picture-only folders last, once their artist exists
+    if (todo.some(g => g.audio.length && !g.artist.trim())) return toast('Fill in the missing artist names first');
+    const bucket = $('#d_bucket', dr).value, total = todo.reduce((s, g) => s + g.audio.length, 0), failed = [], used = new Set();
+    let added = 0, skipped = 0, n = 0;
+    busy = true; $('#ok', dr).disabled = true; $('[data-close2]', dr).textContent = 'Stop';
+    $$('#dTable input, select', dr).forEach(x => x.disabled = true);
+    const norm = s => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const setImage = async (o, key, file, max) => {
+      if (!file || o[key]) return;
+      try { o[key] = await commitImage(await readImage(file, max), ''); save(); } catch { failed.push(file.name); }
+    };
+    for (const g of todo) {
+      if (!dr.isConnected) break;
+      const an = g.artist.trim(), en = g.era.trim();
+      let a = state.artists.find(x => x.name.toLowerCase() === an.toLowerCase());
+      if (!a) { if (!g.audio.length) continue; a = { id: uid(), name: an, bio: '', image: '', banner: '', color: '' }; state.artists.push(a); }
+      used.add(a.id);
+      let e = null;
+      if (en) {
+        e = state.eras.find(x => x.artistId === a.id && x.title.toLowerCase() === en.toLowerCase());
+        if (!e) { e = { id: uid(), artistId: a.id, title: en, color: '', cover: '', yearStart: g.year, yearEnd: null, notes: '' }; state.eras.push(e); }
+        await setImage(e, 'cover', bestImage(g.images, /cover|folder|front|artwork/i), 640);
+      } else {
+        const bn = g.images.find(i => /banner|header/i.test(i.file.name));
+        await setImage(a, 'banner', bn?.file, 1920);
+        await setImage(a, 'image', bestImage(g.images.filter(i => i !== bn), /artist|photo|profile|avatar|folder/i), 640);
+      }
+      for (const { file } of g.audio) {
+        if (!dr.isConnected) break;
+        $('#ok', dr).textContent = `Importing ${++n}/${total}…`;
+        if (state.tracks.some(t => t.artistId === a.id && (t.eraId || null) === (e?.id || null) && t.fileKey && t.fileName === file.name && t.size === file.size)) { skipped++; continue; }
+        try {
+          const m = await fileMeta(file), url = await uploadFile('audio', file, file.name);
+          // "Artist - Title" file names: keep the prefix only when it names somebody else
+          const other = m.fnArtist && !norm(an).includes(norm(m.fnArtist)) && !(norm(an) && norm(m.fnArtist).includes(norm(an)));
+          state.tracks.push({ id: uid(), artistId: a.id, eraId: e?.id || null, bucket, title: other ? m.fnArtist + ' - ' + m.title : m.title, features: m.features, quality: m.quality, type: m.type, date: m.date, notes: m.notes,
+            duration: await probeDuration(file), fileKey: url, fileName: file.name, size: file.size, mime: file.type, grail: false });
+          added++; save(); // as we go, so stopping halfway keeps what was imported
+        } catch { failed.push(file.name); }
+      }
+    }
+    save();
+    toast(`Imported ${added} track(s)` + (skipped ? `, ${skipped} already in the archive` : '') + (failed.length ? `, ${failed.length} failed` : ''));
+    if (!dr.isConnected) return render();
+    if (failed.length) { // keep the list on screen: a toast is gone too fast to read it
+      $('#dTable', dr).innerHTML = `<div class="field"><label>These files could not be imported</label><textarea class="mono" rows="8" readonly>${esc(failed.join('\n'))}</textarea></div>`;
+      $('#ok', dr).textContent = 'Finished'; $('[data-close2]', dr).textContent = 'Close'; return render();
+    }
+    closeDrawer(); const to = '#/artist/' + [...used][0];
+    if (used.size === 1 && location.hash !== to) location.hash = to; else render();
   };
 }
 
@@ -732,7 +915,7 @@ function parseCSV(text) {
   return rows.filter(r => r.some(c => c.trim()));
 }
 const CSV_FIELDS = [
-  ['artist', 'Artist', /^artists?$|^act$/i], ['era', 'Era', /era|album|project/i], ['title', 'Track name', /track|title|song|name/i],
+  ['artist', 'Artist', /^(artists?|act)(\s+names?)?$/i], ['era', 'Era', /era|album|project/i], ['title', 'Track name', /track|title|song|name/i],
   ['quality', 'Quality', /quality|rip/i], ['date', 'Leak date', /date|leak|year/i], ['notes', 'Notes', /note|comment|info/i],
   ['type', 'Type', /^type$/i], ['features', 'Featured', /feat|guest/i], ['bucket', 'Category', /categ|bucket|status|section/i],
   ['source', 'Source', /source|from/i], ['altTitles', 'Alt titles', /alt|aka|other/i], ['grail', 'Grail', /grail|best/i]];
@@ -795,13 +978,19 @@ function csvForm(artistId = '') {
   };
 }
 
+/** Point a track at a newly uploaded file, dropping the old one (and anything still playing from it). */
+function setAudioFile(t, url, file) {
+  if (cur === t.id) stopPlayer();
+  if (spareId === t.id) dropSpare();
+  delFile(t.fileKey);
+  Object.assign(t, { fileKey: url, fileName: file.name, size: file.size, mime: file.type });
+}
 /** Drop an audio file onto a track row to attach it (for catalogue entries imported without audio). */
 async function attachAudio(t, file) {
   if (!(file.type.startsWith('audio/') || /\.(mp3|flac|wav|m4a|ogg|aac|opus|aiff?)$/i.test(file.name))) return toast('Not an audio file');
   toast(`Uploading ${file.name}…`);
   try {
-    const url = await uploadFile('audio', file, file.name); await delFile(t.fileKey);
-    Object.assign(t, { fileKey: url, fileName: file.name, size: file.size, mime: file.type });
+    setAudioFile(t, await uploadFile('audio', file, file.name), file);
     const d = await probeDuration(file); if (d) t.duration = d;
     save(); render(); toast('Audio attached');
   } catch { toast('Audio upload failed'); }
@@ -811,34 +1000,43 @@ async function attachAudio(t, file) {
 const mkAudio = () => { const a = new Audio(); a.preload = 'auto'; return a; };
 let audio = mkAudio(), spare = null, spareId = null, nextPick = null, fadeT = 0, bindAudio = () => { };
 let cur = null, queue = [], shuffle = false, loop = 'off', objUrl = null, history = [];
+/** Fully release an element: clearing src alone keeps its connection open until load(). */
+const killAudio = a => { a.onplay = a.onpause = a.onended = a.ontimeupdate = a.onloadedmetadata = a.onerror = null; a.pause(); a.removeAttribute('src'); a.load(); };
+const dropSpare = () => { if (spare) killAudio(spare); spare = spareId = null; };
+let fading = null;
+/** Finish a running crossfade now: silence the outgoing track and bring the current one to full volume. */
+function endFade() { clearInterval(fadeT); if (!fading) return; killAudio(fading); fading = null; audio.volume = volNow(); }
 const volNow = () => (+$('#vol').value || 0) / 100;
 
 function visibleIds() { const ids = $$('.row[data-tid]').map(r => r.dataset.tid); return ids; }
 function playFromList(id) { const ids = visibleIds(); queue = ids.includes(id) ? ids : [id]; history = []; playTrack(id); }
-function queueInsertNext(id) { const i = queue.indexOf(cur); queue = queue.filter(x => x !== id); queue.splice(queue.indexOf(cur) + 1 || 0, 0, id); toast('Playing next'); renderQueueIfOpen(); }
+function queueInsertNext(id) { if (id === cur) return toast('Already playing'); queue = queue.filter(x => x !== id); queue.splice(queue.indexOf(cur) + 1, 0, id); nextPick = track(id)?.fileKey ? id : null; toast('Playing next'); renderQueueIfOpen(); }
 
 /** Play a track. A preloaded `spare` element (gapless) is reused; xf > 0 crossfades from the current element over xf seconds. */
 async function playTrack(id, xf = 0) {
   const t = track(id); if (!t) return;
   if (!t.fileKey) { toast('No audio file attached to this track'); return; }
+  endFade(); // a fade still running would otherwise leave its outgoing track playing
   const old = audio; let a;
-  if (spare && spareId === id) { a = spare; spare = null; }
-  else { if (spare) spare.removeAttribute('src'); spare = null; a = mkAudio(); a.src = t.fileKey; } // streamed from the server with Range support
+  if (spare && spareId === id) { a = spare; spare = spareId = null; }
+  else { dropSpare(); a = mkAudio(); a.src = t.fileKey; } // streamed from the server with Range support
   old.onplay = old.onpause = old.onended = old.ontimeupdate = old.onloadedmetadata = old.onerror = null;
-  clearInterval(fadeT);
   audio = a; bindAudio(a); cur = id; nextPick = null;
   a.playbackRate = +$('#speed').value; a.muted = old.muted;
   const target = volNow();
   if (xf > 0 && !old.paused && old.src) {
-    a.volume = 0; const t0 = performance.now();
-    fadeT = setInterval(() => { const p = Math.min(1, (performance.now() - t0) / (xf * 1000)); a.volume = volNow() * p; old.volume = target * (1 - p); if (p >= 1) { clearInterval(fadeT); old.pause(); old.removeAttribute('src'); } }, 50);
-  } else { old.pause(); old.removeAttribute('src'); a.volume = target; }
+    a.volume = 0; fading = old; const t0 = performance.now();
+    fadeT = setInterval(() => { const p = Math.min(1, (performance.now() - t0) / (xf * 1000)); a.volume = volNow() * p; old.volume = target * (1 - p); if (p >= 1) endFade(); }, 50);
+  } else { killAudio(old); a.volume = target; }
   if (a.readyState >= 1) a.onloadedmetadata && a.onloadedmetadata();
   try { await a.play(); } catch { }
   updatePlayerMeta(); updatePlayingUI(); renderQueueIfOpen();
 }
-function stopPlayer() { audio.pause(); audio.removeAttribute('src'); cur = null; updatePlayerMeta(); updatePlayingUI(); }
-function togglePlay() { if (!cur) { const f = visibleIds().find(i => track(i)?.fileKey); if (f) playFromList(f); else toast('No playable tracks here'); return; } audio.paused ? audio.play() : audio.pause(); }
+function stopPlayer() {
+  const muted = audio.muted; endFade(); killAudio(audio); audio = mkAudio(); bindAudio(audio); audio.volume = volNow(); audio.muted = muted; cur = nextPick = null;
+  setPos(0, 0); setTotal(0); closeFs();
+  updatePlayerMeta(); updatePlayingUI(); }
+function togglePlay() { if (!cur) { const q = queue.find(i => track(i)?.fileKey); if (q) return playTrack(q); const f = visibleIds().find(i => track(i)?.fileKey); if (f) playFromList(f); else toast('No playable tracks here'); return; } if (audio.paused) audio.play().catch(() => { }); else { endFade(); audio.pause(); } }
 /** The track that follows the current one (cached so shuffle picks the same one that was preloaded). */
 function peekNext() {
   if (nextPick && queue.includes(nextPick)) return nextPick;
@@ -851,18 +1049,19 @@ function peekNext() {
 function step(dir, auto) {
   if (!cur) return;
   if (auto && loop === 'one') { audio.currentTime = 0; audio.play(); return; }
-  if (dir < 0) { if (audio.currentTime > 3 || !history.length) { audio.currentTime = 0; return; } return playTrack(history.pop()); }
+  if (dir < 0) { history = history.filter(track); if (audio.currentTime > 3 || !history.length) { audio.currentTime = 0; return; } return playTrack(history.pop()); }
   const nxt = peekNext();
   if (!nxt || (auto && !S().autoNext)) { if (auto) { audio.pause(); audio.currentTime = 0; } return; }
   history.push(cur); playTrack(nxt);
 }
 /** Called on every time update of the active element: preloads the next track (gapless) and starts a crossfade near the end. */
 function transitionTick() {
+  if (audio.paused) return; // seeking while paused also fires time updates
   const d = audio.duration; if (!isFinite(d) || !d || loop === 'one') return;
   const s = S(), rem = d - audio.currentTime;
   if (rem > Math.max(20, s.crossfade + 5)) return;
   const nxt = peekNext(); if (!nxt || nxt === cur) return;
-  if (s.gapless && !spare) { spare = mkAudio(); spareId = nxt; spare.src = track(nxt).fileKey; }
+  if (s.gapless && (!spare || spareId !== nxt)) { dropSpare(); spare = mkAudio(); spareId = nxt; spare.src = track(nxt).fileKey; }
   if (s.crossfade > 0 && s.autoNext && rem <= s.crossfade && rem > 0.25 && d > s.crossfade * 2) { history.push(cur); playTrack(nxt, s.crossfade); }
 }
 
@@ -872,36 +1071,68 @@ function updatePlayerMeta() {
   const ti = $('#plTitle'); ti.textContent = t ? t.title : 'Nothing playing';
   $('#plArtist').textContent = t ? (a?.name || '') + (t.features ? ' feat. ' + t.features : '') : 'Pick a track to start';
   const b = $('#plEra'); b.hidden = !e; if (e) b.textContent = e.title;
+  updateFs();
   const box = ti.parentElement; box.classList.remove('scroll');
   requestAnimationFrame(() => { if (ti.scrollWidth > box.clientWidth) { box.style.setProperty('--shift', -(ti.scrollWidth - box.clientWidth + 10) + 'px'); box.classList.add('scroll'); } });
 }
 function updatePlayingUI() {
   const playing = cur && !audio.paused;
-  $('#btnPlay').innerHTML = playing ? I.pause : I.play;
+  $('#btnPlay').innerHTML = $('#fsPlay').innerHTML = playing ? I.pause : I.play;
   $$('.row').forEach(r => { const on = r.dataset.tid === cur; const tt = $('.tt', r), tk = track(r.dataset.tid); if (tt && tk) tt.style.color = ttColor(tk) || ''; r.classList.toggle('playing', on); $('[data-play]', r) && ($('[data-play]', r).innerHTML = on && playing ? I.pause : I.play); });
 }
 const setRange = (el, p) => el.style.setProperty('--p', p + '%');
+/** Position (0–1000) and elapsed seconds, shown in both the mini and the full screen player. */
+function setPos(p, secs) { for (const [bar, txt] of [['#scrub', '#tCur'], ['#fsScrub', '#fsCur']]) { $(bar).value = p; setRange($(bar), p / 10); $(txt).textContent = fmt(secs); } }
+const setTotal = secs => { $('#tTot').textContent = $('#fsTot').textContent = fmt(secs); };
+
+/* ── Full screen player: the cover, over a blurred, drifting copy of itself ── */
+const fsOpen = () => !$('#fs').hidden;
+function updateFs() {
+  if (!fsOpen()) return;
+  const t = track(cur); if (!t) return;
+  const src = $('#plCover img').getAttribute('src'), bg = $('#fsBg');
+  $('#fsTitle').textContent = t.title; $('#fsArtist').textContent = $('#plArtist').textContent; $('#fsEra').textContent = tEra(t)?.title || '';
+  if (bg.dataset.src === src) return;
+  bg.dataset.src = src; $('#fsCover').innerHTML = `<img src="${src}" alt="" draggable="false">`;
+  const old = [...bg.children], layer = document.createElement('div'); // the new colours fade in over the old ones
+  layer.className = 'fs-layer'; layer.innerHTML = `<img src="${src}" alt="">`.repeat(4); bg.append(layer);
+  setTimeout(() => old.forEach(x => x.remove()), 1200);
+}
+function openFs() {
+  if (!cur) return toast('Play a track first');
+  $('#fs').hidden = false; $('#app').inert = $('#player').inert = true; document.body.classList.add('fs-on');
+  updateFs(); $('#fsPlay').focus();
+}
+function closeFs() {
+  if (!fsOpen()) return;
+  $('#fs').hidden = true; $('#app').inert = $('#player').inert = false; document.body.classList.remove('fs-on'); $('#btnFs').focus();
+}
 function initPlayer() {
   $('#btnPrev').innerHTML = I.prev; $('#btnNext').innerHTML = I.next; $('#btnShuffle').innerHTML = I.shuffle; $('#btnLoop').innerHTML = I.loop; $('#btnQueue').innerHTML = I.queue; $('#btnMute').innerHTML = I.vol;
+  $('#btnFs').innerHTML = I.expand; $('#fsClose').innerHTML = I.chev; $('#fsPrev').innerHTML = I.prev; $('#fsNext').innerHTML = I.next; $('#fsShuffle').innerHTML = I.shuffle; $('#fsLoop').innerHTML = I.loop; $('#fsQueue').innerHTML = I.queue; $('#fsPlay').innerHTML = I.play;
+  $('#btnFs').onclick = openFs; $('#fsClose').onclick = closeFs; $('#fsPlay').onclick = togglePlay; $('#fsNext').onclick = () => step(1); $('#fsPrev').onclick = () => step(-1); $('#fsQueue').onclick = openQueue;
   $('#btnPlay').innerHTML = I.play;
   $('#btnPlay').onclick = togglePlay; $('#btnNext').onclick = () => step(1); $('#btnPrev').onclick = () => step(-1);
-  $('#btnShuffle').onclick = e => { shuffle = !shuffle; e.currentTarget.classList.toggle('on', shuffle); toast('Shuffle ' + (shuffle ? 'on' : 'off')); };
-  $('#btnLoop').onclick = e => { loop = { off: 'all', all: 'one', one: 'off' }[loop]; e.currentTarget.classList.toggle('on', loop !== 'off'); e.currentTarget.title = 'Loop: ' + loop; toast('Loop: ' + loop); };
+  $('#btnShuffle').onclick = $('#fsShuffle').onclick = () => { shuffle = !shuffle; nextPick = null; ['#btnShuffle', '#fsShuffle'].forEach(s => $(s).classList.toggle('on', shuffle)); toast('Shuffle ' + (shuffle ? 'on' : 'off')); };
+  $('#btnLoop').onclick = $('#fsLoop').onclick = () => { loop = { off: 'all', all: 'one', one: 'off' }[loop]; nextPick = null; ['#btnLoop', '#fsLoop'].forEach(s => { $(s).classList.toggle('on', loop !== 'off'); $(s).title = 'Loop: ' + loop; }); toast('Loop: ' + loop); };
   $('#btnQueue').onclick = openQueue;
   const sc = $('#scrub'); let drag = false;
-  sc.oninput = () => { drag = true; setRange(sc, sc.value / 10); $('#tCur').textContent = fmt(sc.value / 1000 * (audio.duration || 0)); };
-  sc.onchange = () => { if (audio.duration) audio.currentTime = sc.value / 1000 * audio.duration; drag = false; };
+  [sc, $('#fsScrub')].forEach(bar => {
+    bar.oninput = () => { drag = true; setPos(+bar.value, bar.value / 1000 * (audio.duration || 0)); };
+    bar.onchange = () => { if (audio.duration) audio.currentTime = bar.value / 1000 * audio.duration; drag = false; };
+  });
   bindAudio = a => {
-    a.ontimeupdate = () => { if (!drag) { const p = a.duration ? a.currentTime / a.duration * 1000 : 0; sc.value = p; setRange(sc, p / 10); $('#tCur').textContent = fmt(a.currentTime); } transitionTick(); };
-    a.onloadedmetadata = () => { $('#tTot').textContent = fmt(a.duration); const t = track(cur); if (t && !t.duration && isFinite(a.duration)) { t.duration = a.duration; save(); $$(`.row[data-tid="${t.id}"] .dur`).forEach(d => d.textContent = fmt(t.duration)); } };
+    a.ontimeupdate = () => { if (!drag) setPos(a.duration ? a.currentTime / a.duration * 1000 : 0, a.currentTime); transitionTick(); };
+    a.onloadedmetadata = () => { setTotal(a.duration); const t = track(cur); if (t && !t.duration && isFinite(a.duration)) { t.duration = a.duration; save(); $$(`.row[data-tid="${t.id}"] .dur`).forEach(d => d.textContent = fmt(t.duration)); } };
     a.onplay = a.onpause = updatePlayingUI; a.onended = () => step(1, true);
     a.onerror = () => { if (cur) toast('Could not play this file'); };
   };
   bindAudio(audio);
   const sp = $('#speed'); sp.onchange = () => audio.playbackRate = +sp.value;
-  const v = $('#vol'); const setVol = () => { audio.volume = v.value / 100; setRange(v, v.value); $('#btnMute').innerHTML = audio.muted || +v.value === 0 ? I.mute : I.vol; localStorage.lgVol = v.value; };
+  const v = $('#vol'), fv = $('#fsVol'); const setVol = () => { audio.volume = v.value / 100; setRange(v, v.value); fv.value = v.value; setRange(fv, v.value); $('#btnMute').innerHTML = $('#fsMute').innerHTML = audio.muted || +v.value === 0 ? I.mute : I.vol; localStorage.lgVol = v.value; };
   v.oninput = () => { audio.muted = false; setVol(); }; v.value = localStorage.lgVol ?? 80; setVol();
-  $('#btnMute').onclick = () => { audio.muted = !audio.muted; setVol(); };
+  fv.oninput = () => { v.value = fv.value; v.oninput(); };
+  $('#btnMute').onclick = $('#fsMute').onclick = () => { audio.muted = !audio.muted; if (fading) fading.muted = audio.muted; setVol(); };
   setRange(sc, 0);
 }
 
@@ -979,14 +1210,22 @@ document.addEventListener('click', e => {
 
 /* ───────────── Boot ───────────── */
 document.addEventListener('keydown', e => {
-  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-  if (e.key === 'Escape') { closeSettings(); closeDrawer(); $('#menuRoot').innerHTML = ''; if (typing) document.activeElement.blur(); }
-  else if (!typing && e.key === '/') { e.preventDefault(); const q = $('#q'); if (q) q.focus(); else { location.hash = '#/'; setTimeout(() => $('#q')?.focus(), 30); } }
+  const ae = document.activeElement, typing = /INPUT|TEXTAREA|SELECT/.test(ae.tagName) && ae.type !== 'range'; // sliders keep focus after a drag
+  if (e.key === 'Escape') { if (!closeDrawerFn) closeFs(); closeSettings(); closeDrawer(); $('#menuRoot').innerHTML = ''; if (typing) document.activeElement.blur(); }
+  else if (!typing && e.key === '/') { e.preventDefault(); closeFs(); const q = $('#q'); if (q) q.focus(); else { location.hash = '#/'; setTimeout(() => $('#q')?.focus(), 30); } }
   else if (!typing && e.code === 'Space') { e.preventDefault(); togglePlay(); }
 });
+// A file dropped just outside a drop zone would otherwise make the browser leave the page and open it.
+['dragover', 'drop'].forEach(ev => document.addEventListener(ev, e => { if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault(); }));
 (async function boot() {
   initPlayer();
   try { await loadState(); } catch { $('#app').innerHTML = '<div class="empty"><h3>Can’t reach the LocalGrid server</h3><p>Start it with <code>node server.js</code> and reload.</p></div>'; return; }
   render();
-  window.addEventListener('beforeunload', () => { if (saveT) { clearTimeout(saveT); saveT = 0; flush(); } });
+  window.addEventListener('beforeunload', e => {
+    if (!dirty && !inflight) return;
+    // Ask before leaving when the last save can't be guaranteed to arrive.
+    const risky = saveFailed || (dirty && inflight) || !fitsKeepalive(JSON.stringify(state));
+    if (dirty) flush();
+    if (risky) { e.preventDefault(); e.returnValue = ''; }
+  });
 })();
