@@ -10,6 +10,9 @@ const PORT = +process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1'; // keep local unless you set HOST=0.0.0.0 (and then set ACCESS_TOKEN)
 // Optional auth: set ACCESS_TOKEN (or PASSWORD) to require a login. Off by default.
 const TOKEN = process.env.ACCESS_TOKEN || process.env.PASSWORD || '';
+// Optional guest mode: visitors without the token can browse and stream, only the token holder can change anything.
+const GUESTS = /^(1|true|yes|on)$/i.test(process.env.GUEST_MODE || '');
+if (GUESTS && !TOKEN) { console.error('GUEST_MODE needs ACCESS_TOKEN: without a token, every visitor would have full access.'); process.exit(1); }
 const COOKIE = 'localgrid_auth';
 const sign = v => crypto.createHmac('sha256', TOKEN).update('localgrid-session:' + v).digest('hex');
 const SESSION = TOKEN ? sign('v1') : '';
@@ -21,6 +24,8 @@ const isAuthed = req => {
   const h = req.headers['x-access-token'] || (/^Bearer (.+)$/i.exec(req.headers.authorization || '') || [])[1];
   return !!h && safeEq(h, TOKEN);
 };
+/** Everything a guest may request. Anything not listed is refused, so a new route is private until it is added here. */
+const guestMay = (method, p) => (method === 'GET' || method === 'HEAD') && (p === '/api/state' || /^\/(files|transcode)\//.test(p) || !p.startsWith('/api/'));
 // Throttle failed logins per IP: 5 failures → locked for a minute.
 const fails = new Map();
 const locked = ip => { const f = fails.get(ip); return f && f.n >= 5 && Date.now() - f.t < 60000; };
@@ -28,15 +33,13 @@ const noteFail = ip => { const f = fails.get(ip); fails.set(ip, { n: f && Date.n
 const loginPage = msg => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LocalGrid — Sign in</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;color:#eee;font:16px system-ui,sans-serif}form{display:flex;flex-direction:column;gap:12px;width:min(320px,86vw)}
 input,button{padding:12px;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font:inherit}button{background:#3b82f6;border-color:#3b82f6;cursor:pointer}p{margin:0;color:#f87171;min-height:1em}</style></head>
-<body><form method="POST" action="/login"><h2 style="margin:0">LocalGrid</h2><input type="password" name="token" placeholder="Access token" autofocus autocomplete="current-password"><button>Sign in</button><p>${msg || ''}</p></form></body></html>`;
+<body><form method="POST" action="/login"><h2 style="margin:0">LocalGrid</h2><input type="password" name="token" placeholder="Access token" autofocus autocomplete="current-password"><button>Sign in</button><p>${msg || ''}</p>${GUESTS ? '<a href="/" style="color:#9ab">Continue as guest</a>' : ''}</form></body></html>`;
 const ROOT = __dirname;
 const PUBLIC = path.join(ROOT, 'public');
 const DATA = path.join(ROOT, 'data');
-const DB_FILE = path.join(DATA, 'db.json');
-const UPLOADS = path.join(DATA, 'uploads');
 const KINDS = ['audio', 'images'];
-
-for (const k of KINDS) fs.mkdirSync(path.join(UPLOADS, k), { recursive: true });
+const store = require('./storage')(DATA); // one folder per artist, see storage.js
+const transcoder = require('./transcode')(DATA); // optional ffmpeg, see transcode.js
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
@@ -58,68 +61,12 @@ function readBody(req, limit) {
   });
 }
 
-// Atomic JSON write (temp file + rename), serialized so concurrent saves can't interleave.
-let writing = Promise.resolve();
-// Run fn after all earlier writes. The caller sees fn's error, but the chain itself never stays rejected,
-// so one failed write (disk full, locked file) can't block every later save.
-const enqueue = fn => { const p = writing.then(fn); writing = p.catch(() => { }); return p; };
-const writeDB = text => {
-  const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, text); fs.renameSync(tmp, DB_FILE);
-};
-// Optimistic concurrency: db.json carries `version`; a PUT must send the version it last loaded.
-// Check + write happen together inside the serialized chain so two tabs can't both pass the check.
-// Only a missing file counts as a new library; an unreadable or corrupt one throws, so it is never overwritten.
-const currentVersion = () => fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')).version || 1 : 1;
-const putState = j => enqueue(() => {
-  const cur = currentVersion();
-  if (j.version !== cur) return { conflict: true, version: cur };
-  j.version = cur + 1;
-  writeDB(JSON.stringify(j, null, 2));
-  return { ok: true, version: j.version };
-});
-
-// Resolve a "/files/<kind>/<name>" URL to a safe absolute path (or null).
-function filePath(url) {
-  const m = /^\/files\/(audio|images)\/([\w.-]+)$/.exec(url || '');
-  if (!m || m[2].includes('..')) return null;
-  return path.join(UPLOADS, m[1], m[2]);
-}
-
-// Orphan cleanup: delete files in data/uploads/ that no string in db.json references.
-// Walks every string in the DB (not just known field names) so a new field can't cause data loss.
-// Runs inside the `writing` chain so it can't interleave with a state save, and skips files younger than
-// GRACE_MS: an upload lands on disk before the client's debounced save references it.
-const GRACE_MS = 10 * 60 * 1000;
-const cleanupUploads = dry => enqueue(() => {
-  const db = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : {};
-  const used = new Set();
-  const walk = v => {
-    if (typeof v === 'string') { const f = filePath(v); if (f) used.add(f); }
-    else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-  };
-  walk(db);
-  const removed = []; let bytes = 0, kept = 0;
-  for (const kind of KINDS) {
-    const dir = path.join(UPLOADS, kind);
-    for (const name of fs.readdirSync(dir)) {
-      const f = path.join(dir, name);
-      let st; try { st = fs.statSync(f); } catch { continue; }
-      if (!st.isFile()) continue;
-      if (used.has(f) || Date.now() - st.mtimeMs < GRACE_MS) { kept++; continue; }
-      if (!dry) { try { fs.unlinkSync(f); } catch { continue; } }
-      removed.push(`/files/${kind}/${name}`); bytes += st.size;
-    }
-  }
-  return { dryRun: !!dry, removed: removed.length, bytes, kept, files: removed };
-});
-
-function serveFile(req, res, file, cache) {
+function serveFile(req, res, file, cache, mediaOnly) {
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return send(res, 404, { error: 'Not found' });
-    const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
-    const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': cache };
+    let type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+    if (mediaOnly && (!/^(audio|image)\//.test(type) || type === 'image/svg+xml')) type = 'application/octet-stream'; // an upload must never run as a page
+    const base = { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Accept-Ranges': 'bytes', 'Cache-Control': cache };
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
     if (range) {
       let start = range[1] === '' ? Math.max(0, st.size - +range[2]) : +range[1];
@@ -141,7 +88,7 @@ const crcFile = file => new Promise((resolve, reject) => { let c = 0; fs.createR
 
 const cleanName = (s, fallback = 'Untitled') => (String(s || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').replace(/[. ]+$/, '').trim().match(/^.{0,150}/u)[0]) || fallback; // /u: never cut an emoji in half
 const disposition = name => `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
-const trackFile = t => { const f = t && t.fileKey ? filePath(t.fileKey) : null; return f && fs.existsSync(f) ? f : null; };
+const trackFile = t => { const f = t && t.fileKey ? store.resolve(t.fileKey) : null; return f && fs.existsSync(f) ? f : null; };
 const trackName = t => cleanName(t.title) + (path.extname(t.fileKey || '').toLowerCase());
 function uniqueName(used, name) {
   let n = name, i = 2; const ext = path.extname(name), base = name.slice(0, name.length - ext.length);
@@ -149,7 +96,7 @@ function uniqueName(used, name) {
   used.add(n.toLowerCase()); return n;
 }
 
-async function sendZip(res, zipName, entries) { // entries: [{name: 'Folder/file.ext', file: absPath}]
+async function sendZip(res, zipName, entries) { // entries: [{name: 'Folder/file.ext', data: Buffer}] or [{name, open: () => absPath}]
   // DOS dates only cover 1980–2107
   const dosDT = d => d.getFullYear() < 1980 ? { time: 0, date: 33 } : ({ time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() });
   res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': disposition(zipName), 'Cache-Control': 'no-store' });
@@ -170,14 +117,15 @@ async function sendZip(res, zipName, entries) { // entries: [{name: 'Folder/file
   let offset = 0; const central = [];
   for (const e of entries) {
     if (res.destroyed) throw new Error('Client disconnected');
-    let st; try { st = fs.statSync(e.file); } catch { continue; } // deleted since the list was built
+    let st, file; try { file = e.open && e.open(); st = e.data ? { size: e.data.length, mtime: new Date() } : fs.statSync(file); } catch { continue; } // deleted since the list was built
     const x = extra64(st.size >= MAX32 ? [st.size, st.size] : []);
-    const crc = await crcFile(e.file), { time, date } = dosDT(st.mtime), nm = Buffer.from(e.name, 'utf8');
+    const crc = e.data ? crcUpdate(0, e.data) : await crcFile(file), { time, date } = dosDT(st.mtime), nm = Buffer.from(e.name, 'utf8');
     const h = Buffer.alloc(30);
     h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(x.length ? 45 : 20, 4); h.writeUInt16LE(0x0800, 6); h.writeUInt16LE(0, 8); h.writeUInt16LE(time, 10); h.writeUInt16LE(date, 12);
     h.writeUInt32LE(crc, 14); h.writeUInt32LE(cap(st.size), 18); h.writeUInt32LE(cap(st.size), 22); h.writeUInt16LE(nm.length, 26); h.writeUInt16LE(x.length, 28);
     await write(h); await write(nm); await write(x);
-    for await (const chunk of fs.createReadStream(e.file)) await write(chunk);
+    if (e.data) await write(e.data);
+    else for await (const chunk of fs.createReadStream(e.open())) await write(chunk);
     central.push({ nm, crc, size: st.size, time, date, offset }); offset += 30 + nm.length + x.length + st.size;
   }
   let cdSize = 0;
@@ -201,7 +149,7 @@ async function sendZip(res, zipName, entries) { // entries: [{name: 'Folder/file
 }
 
 async function handleDownload(u, res) {
-  const db = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : { artists: [], eras: [], tracks: [] };
+  const db = await store.get();
   const tid = u.searchParams.get('track'), eid = u.searchParams.get('era'), aid = u.searchParams.get('artist');
   if (tid) {
     const t = db.tracks.find(x => x.id === tid), f = trackFile(t);
@@ -211,7 +159,7 @@ async function handleDownload(u, res) {
     return pipeline(fs.createReadStream(f), res, () => { });
   }
   const collect = (tracks, prefix, used) => tracks.map(t => ({ t, file: trackFile(t) })).filter(x => x.file)
-    .map(x => ({ name: prefix + uniqueName(used, trackName(x.t)), file: x.file }));
+    .map(x => ({ name: prefix + uniqueName(used, trackName(x.t)), open: () => trackFile(x.t) }));
   if (eid) {
     const e = db.eras.find(x => x.id === eid); if (!e) return send(res, 404, { error: 'Era not found' });
     const entries = collect(db.tracks.filter(t => t.eraId === e.id), '', new Set());
@@ -234,34 +182,33 @@ async function handleDownload(u, res) {
   send(res, 400, { error: 'Specify track, era or artist' });
 }
 
-// Backup: ?mode=db → just db.json; ?mode=full → zip of all of data/ (db.json + uploads, original bytes).
+// Backup: ?mode=full → zip of the whole library; ?mode=json → the same folders with only the JSON files.
 async function handleBackup(u, res) {
   const stamp = new Date().toISOString().slice(0, 10), full = u.searchParams.get('mode') === 'full';
-  // Snapshot db.json inside the write chain so a concurrent save can't tear it (and the zip's CRC stays valid).
-  const snap = path.join(require('os').tmpdir(), `localgrid-db-${crypto.randomUUID()}.json`);
-  await enqueue(() => { if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, snap); else fs.writeFileSync(snap, '{}'); });
-  const cleanup = () => fs.unlink(snap, () => { });
-  res.on('close', cleanup);
-  if (!full) {
-    const st = fs.statSync(snap);
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': st.size, 'Content-Disposition': disposition(`localgrid-db-${stamp}.json`), 'Cache-Control': 'no-store' });
-    return pipeline(fs.createReadStream(snap), res, () => { });
+  return sendZip(res, `localgrid-${full ? 'backup' : 'info'}-${stamp}.zip`, await store.backup(full));
+}
+// Export: one artist or era folder as stored, to import into another LocalGrid.
+async function handleExport(u, res) {
+  const r = await store.exportFolder({ artist: u.searchParams.get('artist'), era: u.searchParams.get('era') });
+  if (!r) return send(res, 404, { error: 'Not found' });
+  return sendZip(res, cleanName(r.title) + '.localgrid.zip', r.entries);
+}
+
+// Guests get a shared copy that is at most 30 s old, so many visitors don't each reread the library from disk.
+let guestCopy = { at: 0, version: -1, body: '' };
+async function guestState() {
+  if (guestCopy.version !== store.version() || Date.now() - guestCopy.at > 30000) {
+    const { warnings, ...lib } = await store.get(); // warnings are about folders on this machine
+    guestCopy = { at: Date.now(), version: lib.version, body: JSON.stringify({ ...lib, session: { role: 'guest', auth: true, transcode: transcoder.available() } }) };
   }
-  const entries = [{ name: 'data/db.json', file: snap }];
-  for (const kind of KINDS) {
-    const dir = path.join(UPLOADS, kind);
-    for (const name of fs.readdirSync(dir)) {
-      const f = path.join(dir, name);
-      try { if (fs.statSync(f).isFile()) entries.push({ name: `data/uploads/${kind}/${name}`, file: f }); } catch { }
-    }
-  }
-  return sendZip(res, `localgrid-backup-${stamp}.zip`, entries);
+  return guestCopy.body;
 }
 
 const server = http.createServer(async (req, res) => {
   try {
     let u, p; try { u = new URL(req.url, 'http://x'); p = decodeURIComponent(u.pathname); } catch { return send(res, 400, { error: 'Bad URL' }); }
 
+    let guest = false;
     if (TOKEN) {
       const ip = req.socket.remoteAddress || '';
       if (p === '/login' && req.method === 'POST') {
@@ -273,51 +220,56 @@ const server = http.createServer(async (req, res) => {
         return res.end();
       }
       if (p === '/logout') { res.writeHead(303, { Location: '/', 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }); return res.end(); }
-      if (!isAuthed(req)) {
-        if (p.startsWith('/api/') || p.startsWith('/files/')) return send(res, 401, { error: 'Unauthorized' });
+      if (p === '/login' && req.method === 'GET') return send(res, 200, loginPage(''), 'text/html; charset=utf-8');
+      guest = GUESTS && !isAuthed(req);
+      if (guest && !guestMay(req.method, p)) return send(res, 403, { error: 'Guests can only browse and listen. Sign in to make changes' });
+      if (!guest && !isAuthed(req)) {
+        if (/^\/(api|files|transcode)\//.test(p)) return send(res, 401, { error: 'Unauthorized' });
         return send(res, 401, loginPage(''), 'text/html; charset=utf-8');
       }
     }
 
-    if (p === '/api/state' && req.method === 'GET') {
-      if (!fs.existsSync(DB_FILE)) return send(res, 200, { version: 1, artists: [], eras: [], tracks: [], settings: { compact: false } });
-      const db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); db.version = db.version || 1;
-      return send(res, 200, db);
-    }
-    if (p === '/api/state' && req.method === 'PUT') {
+    if (p === '/api/state' && req.method === 'GET') return send(res, 200, guest ? await guestState() : { ...await store.get(), session: { role: 'admin', auth: !!TOKEN, transcode: transcoder.available() } });
+    if (p === '/api/state' && (req.method === 'PUT' || req.method === 'PATCH')) { // PUT: the whole library, PATCH: only the artists that changed
       const body = (await readBody(req, 100 * 1024 * 1024)).toString('utf8');
       let j; try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'Invalid JSON' }); }
-      if (!j || !Array.isArray(j.artists) || !Array.isArray(j.eras) || !Array.isArray(j.tracks)) return send(res, 400, { error: 'Invalid state' });
-      const r = await putState(j);
+      if (!j || !Array.isArray(j.artists) || !Array.isArray(j.eras) || !Array.isArray(j.tracks) || (j.removed && !Array.isArray(j.removed))) return send(res, 400, { error: 'Invalid state' });
+      const r = await (req.method === 'PUT' ? store.put(j) : store.patch(j));
       if (r.conflict) return send(res, 409, { error: 'Version conflict', version: r.version });
       return send(res, 200, r);
     }
-    // Raw-body upload: POST /api/upload?kind=audio|images&ext=mp3  → streams straight to disk
+    // Raw-body upload: POST /api/upload?kind=audio|images&ext=mp3&name=My%20Song → streams to data/incoming/.
+    // The save that first references the file moves it into its artist or era folder.
     if (p === '/api/upload' && req.method === 'POST') {
       const kind = u.searchParams.get('kind');
       const ext = (u.searchParams.get('ext') || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
       if (!KINDS.includes(kind)) return send(res, 400, { error: 'Bad kind' });
-      const name = crypto.randomUUID() + (ext ? '.' + ext : '');
-      const dest = path.join(UPLOADS, kind, name);
-      const out = fs.createWriteStream(dest);
+      if (ext === 'json' || ext === 'tmp') return send(res, 400, { error: 'Bad file type' });
+      const up = store.newUpload(kind, u.searchParams.get('name'), ext), out = fs.createWriteStream(up.part);
       pipeline(req, out, err => {
-        if (err) { fs.unlink(dest, () => { }); return send(res, 500, { error: 'Upload failed' }); }
-        send(res, 200, { url: `/files/${kind}/${name}`, size: out.bytesWritten });
+        try { if (err) throw err; up.commit(); } catch { up.abort(); return send(res, 500, { error: 'Upload failed' }); }
+        send(res, 200, { url: up.url, size: out.bytesWritten });
       });
       return;
     }
-    if (p === '/api/cleanup' && req.method === 'POST') return send(res, 200, await cleanupUploads(u.searchParams.get('dry') === '1'));
+    if (p === '/api/cleanup' && req.method === 'POST') return send(res, 200, await store.cleanup(u.searchParams.get('dry') === '1'));
     if (p === '/api/backup' && req.method === 'GET') return await handleBackup(u, res);
+    if (p === '/api/export' && req.method === 'GET') return await handleExport(u, res);
     if (p === '/api/download' && req.method === 'GET') return await handleDownload(u, res);
     if (p === '/api/file' && req.method === 'DELETE') {
-      const f = filePath(u.searchParams.get('url'));
-      if (!f) return send(res, 400, { error: 'Bad path' });
-      fs.unlink(f, () => send(res, 200, { ok: true }));
-      return;
+      await store.remove(u.searchParams.get('url')); transcoder.forget(u.searchParams.get('url'));
+      return send(res, 200, { ok: true });
     }
     if (p.startsWith('/files/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      const f = filePath(p); if (!f) return send(res, 404, { error: 'Not found' });
-      return serveFile(req, res, f, 'public, max-age=31536000, immutable');
+      const f = store.resolve(p); if (!f) return send(res, 404, { error: 'Not found' });
+      return serveFile(req, res, f, 'public, max-age=31536000, immutable', true);
+    }
+    // The same audio as MP3, for browsers that can't play the original. The first request waits for the conversion.
+    if (p.startsWith('/transcode/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const src = store.resolve('/files/' + p.slice(11)); if (!src) return send(res, 404, { error: 'Not found' });
+      let f; try { f = await transcoder.get(src); } catch (e) { console.warn(`Could not convert ${path.basename(src)}: ${e.message}`); return send(res, 500, { error: 'Conversion failed' }); }
+      if (!f) return send(res, 404, { error: 'Conversion is not available' });
+      return serveFile(req, res, f, 'public, max-age=31536000, immutable', true);
     }
     if (req.method === 'GET' || req.method === 'HEAD') {
       const rel = p === '/' ? 'index.html' : p.slice(1);
@@ -333,7 +285,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`LocalGrid running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}\nData: ${DATA}\nAuth: ${TOKEN ? 'ON (ACCESS_TOKEN)' : 'off'}`);
+// Read the library before accepting requests: this also converts an old data/db.json and finishes an interrupted save.
+Promise.all([transcoder.ready, store.get().catch(e => console.error(`Could not read the library: ${e.message}`))]).then(() => server.listen(PORT, HOST, () => {
+  console.log(`LocalGrid running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}\nData: ${DATA}\nAuth: ${TOKEN ? 'ON (ACCESS_TOKEN)' : 'off'}${GUESTS ? ', guests can browse and listen' : ''}\nffmpeg: ${transcoder.available() ? 'found, audio a browser cannot play is converted' : 'not found (optional)'}`);
   if (!TOKEN && !['127.0.0.1', 'localhost', '::1'].includes(HOST)) console.warn('WARNING: listening on a non-local address with no ACCESS_TOKEN set — anyone who can reach this port has full access.');
-});
+}));

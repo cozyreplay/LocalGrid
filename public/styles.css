@@ -298,3 +298,25 @@ body.fs-on #toasts{top:24px;bottom:auto} /* clear of the big controls */
 .fs-extra{display:flex;align-items:center;gap:10px}
 .fs-extra .icon-btn{color:rgba(255,255,255,.8);font-size:20px}
 .fs-extra input{width:150px}
+
+/* The class above sets display, which would win over the hidden attribute */
+.badge[hidden]{display:none}
+
+/* Not available: no audio here, only links elsewhere */
+.row-wrap.na{background:#3a2f08;border-radius:10px;margin:2px 0}
+.row-wrap.na .row:hover{background:#4a3c0c}
+.row-wrap.na .num{color:#d9bd62}
+.row .lbtn{display:grid;width:32px;height:32px;border-radius:50%;place-items:center;font-size:17px;color:#ffd75e;background:rgba(255,215,94,.14)}
+.row .lbtn:hover{background:rgba(255,215,94,.28)}
+.na-tag{color:#ffd75e;background:rgba(255,215,94,.13);border-color:rgba(255,215,94,.32)}
+.detail a{color:#9db4ff;word-break:break-all}
+.linkrow{display:grid;grid-template-columns:1fr 2fr 34px;gap:8px;margin-bottom:8px;align-items:center}
+.leave-url{padding:12px 14px;border-radius:10px;background:var(--card);border:1px solid var(--border);word-break:break-all;max-height:30vh;overflow:auto}
+.drawer.modal{width:min(480px,92vw)}
+
+/* Search results */
+.page h2.sr{margin-top:34px}
+.row .where{color:var(--muted)}
+.row-wrap.found .row{animation:found 2.2s ease-out}
+@keyframes found{0%,35%{background:rgba(108,140,255,.35)}}
+a.btn{color:inherit;text-decoration:none}
