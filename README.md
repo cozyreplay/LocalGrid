@@ -61,6 +61,10 @@ A small, self-hosted web app for archiving music and tracking discographies. Bui
 
 ## Getting started
 
+**Download the zip:** get the pre-packaged `localgrid.zip` from the [Releases page](https://github.com/cozyreplay/LocalGrid/releases) and unzip it.
+
+**Or clone the repository:**
+
 ```sh
 git clone https://github.com/cozyreplay/LocalGrid.git
 cd LocalGrid
