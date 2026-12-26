@@ -122,8 +122,6 @@ data/
 - **Back up:** use **Export Backup** on the home page, or copy the `data/` folder.
 - **Restore:** use **Import** and choose the backup `.zip`. Settings are not imported.
 
-Libraries from older versions (`data/db.json` and `data/uploads/`) are converted the first time you start this version. The old database is kept as `data/db.json.bak`.
-
 ## License
 
 [MIT](LICENSE) © cozyreplay
