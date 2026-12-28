@@ -275,9 +275,11 @@ function openLinks(t, anchor) {
 const closeMenu = () => { $('#menuRoot').innerHTML = ''; };
 
 /* ───────────── Router + views ───────────── */
-const ui = { q: '', tab: 'all', openEras: new Set(), openRows: new Set() };
+// q: home search. aq: artist page search, during which searchOpen (not openEras) says which eras are open.
+const ui = { q: '', aq: '', tab: 'all', openEras: new Set(), searchOpen: null, openRows: new Set() };
+const openSet = () => ui.aq.trim() ? ui.searchOpen : ui.openEras;
 const route = () => { const m = location.hash.match(/^#\/artist\/(.+)$/); return m ? { name: 'artist', id: m[1] } : { name: 'home' }; };
-window.addEventListener('hashchange', () => { closeFs(); ui.tab = 'all'; ui.openRows.clear(); blockH.clear(); window.scrollTo(0, 0); render(); });
+window.addEventListener('hashchange', () => { closeFs(); ui.tab = 'all'; ui.aq = ''; ui.searchOpen = null; ui.openRows.clear(); blockH.clear(); window.scrollTo(0, 0); render(); });
 
 function topbar(extra = '') {
   return `<div class="topbar glass">
@@ -303,17 +305,86 @@ function allStats() {
   return m;
 }
 
-/** Tracks matching every word, looking at titles, features, version, era and artist. Matches in the title come first. */
+/* ── Search: every word of the query has to be found, allowing for typos ── */
+/** Lower case, without accents, apostrophes or punctuation. Text that is nothing but punctuation is kept as it is. */
+const norm = s => { s = String(s ?? '').toLowerCase(); return s.normalize('NFKD').replace(/[\u0300-\u036f'’`]/g, '').replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim().normalize('NFC') || s.trim(); };
+const docs = new Map(); // text → its searchable forms, worked out once
+function doc(s) {
+  let d = docs.get(s);
+  if (!d) { const text = norm(s), words = text.split(' '); docs.set(s, d = { text, joined: words.join(''), words, pairs: words.slice(1).map((w, i) => words[i] + w) }); }
+  return d;
+}
+/** Typos needed to turn q into w or into the start of w (a word still being typed): wrong, missing, extra or swapped letters. More than max is Infinity. */
+function typos(q, w, max) {
+  if (w.length < q.length - max) return Infinity;
+  let before, prev = Array.from({ length: Math.min(w.length, q.length + max) + 1 }, (_, j) => j);
+  for (let i = 1; i <= q.length; i++) {
+    const row = [i]; let low = i;
+    for (let j = 1; j < prev.length; j++) {
+      let d = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (q[i - 1] === w[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && q[i - 1] === w[j - 2] && q[i - 2] === w[j - 1]) d = Math.min(d, before[j - 2] + 1);
+      row[j] = d; if (d < low) low = d;
+    }
+    if (low > max) return Infinity;
+    before = prev; prev = row;
+  }
+  const best = Math.min(...prev);
+  return best > max ? Infinity : best;
+}
+/** Short words and numbers have to be right, apart from two swapped letters ("teh") or a dropped double letter ("lop") in a three letter word. */
+function wordTypos(q, w) {
+  if (/^\d+$/.test(q) || q.length < 3) return Infinity;
+  if (q.length > 3) return typos(q, w, q.length < 8 ? 1 : 2);
+  const swapped = w.length === 3 && [q[1] + q[0] + q[2], q[0] + q[2] + q[1]].includes(w);
+  const undoubled = w.length === 4 && [...q].some((c, i) => q.slice(0, i) + c + q.slice(i) === w); // "lop" for "loop"
+  return swapped || undoubled ? 1 : Infinity;
+}
+/** A function giving the number of typos between the query and a title plus other text (rest is only asked for when needed): 0 is exact, Infinity no match. */
+function matcher(query) {
+  const words = norm(query).split(' ').map(q => ({ q, seen: new Map() }));
+  const cost = ({ q, seen }, d) => {
+    if (d.text.includes(q) || (q.length > 3 && d.joined.includes(q))) return 0;
+    let best = Infinity;
+    for (const list of q.length > 5 ? [d.words, d.pairs] : [d.words]) for (const w of list) {
+      let c = seen.get(w); if (c === undefined) seen.set(w, c = wordTypos(q, w));
+      if (c < best) best = c;
+    }
+    return best;
+  };
+  return (title, rest) => {
+    const td = doc(title); let sum = 0, rd;
+    for (const w of words) {
+      let c = cost(w, td);
+      if (c && rest) c = Math.min(c, cost(w, rd ??= doc(rest())));
+      if ((sum += c) === Infinity) break;
+    }
+    return sum;
+  };
+}
+/** Only the matches with the fewest typos, so near misses never pad out a search that found what was asked for. */
+function closest(items, costOf) {
+  let best = Infinity, out = [];
+  for (const x of items) { const c = costOf(x); if (c < best) { best = c; out = []; } if (c === best && c < Infinity) out.push(x); }
+  return { list: out, typos: out.length ? best : 0 };
+}
+const closeNote = '<p class="close-note">No exact match. Showing close matches.</p>';
+
+/** Tracks matching the query by title, features, version, era or artist. Matches in the title come first. */
 const MAX_HITS = 100;
 function searchTracks(q) {
-  const words = q.split(/\s+/), names = new Map(state.artists.map(a => [a.id, a.name.toLowerCase()])), out = [[], [], [], []];
-  for (const t of state.tracks) {
-    const title = t.title.toLowerCase(), an = names.get(t.artistId); if (an === undefined) continue;
-    let rest; // only put together when the title alone doesn't match
-    if (!words.every(w => title.includes(w) || (rest ??= [an, tEra(t)?.title, t.altTitles, t.features, t.version].join('\n').toLowerCase()).includes(w))) continue;
-    out[title === q ? 0 : title.startsWith(q) ? 1 : title.includes(q) ? 2 : 3].push(t);
-  }
-  return out.flat();
+  const match = matcher(q), names = new Map(state.artists.map(a => [a.id, a.name])), nq = norm(q), out = [[], [], [], []];
+  const found = closest(state.tracks, t => { const an = names.get(t.artistId); return an === undefined ? Infinity : match(t.title, () => [an, tEra(t)?.title, t.altTitles, t.features, t.version].join('\n')); });
+  for (const t of found.list) { const title = doc(t.title).text; out[title === nq ? 0 : title.startsWith(nq) ? 1 : title.includes(nq) ? 2 : 3].push(t); }
+  return { list: out.flat(), typos: found.typos };
+}
+/** An artist page's eras that match by name or year (with all their tracks) or hold matching tracks (with just those). */
+function searchEras(q, groups) {
+  const match = matcher(q);
+  const scored = groups.map(g => ({ g, own: g.e ? match(g.e.title, () => [g.e.yearStart, g.e.yearEnd].join(' ')) : Infinity, ts: g.ts.map(t => match(t.title, () => [tEra(t)?.title, t.altTitles, t.features, t.version].join('\n'))) }));
+  const best = scored.reduce((m, s) => s.ts.reduce((n, c) => Math.min(n, c), Math.min(m, s.own)), Infinity);
+  const list = best === Infinity ? [] : scored.map(s => s.own === best ? s.g : { e: s.g.e, ts: s.g.ts.filter((t, i) => s.ts[i] === best) })
+    .filter((g, i) => g.ts.length || (scored[i].own === best && ui.tab === 'all'));
+  return { list, typos: list.length ? best : 0 };
 }
 /** Go to the artist page with this track in view. */
 function revealTrack(t) {
@@ -332,8 +403,9 @@ function showRevealed(groups) {
 function renderHome(app) {
   const stats = allStats();
   const q = ui.q.trim().toLowerCase();
-  const found = q ? searchTracks(q) : [], hits = found.slice(0, MAX_HITS); shownIds = hits.map(t => t.id);
-  const list = state.artists.filter(a => !q || a.name.toLowerCase().includes(q)).sort((a, b) => a.name.localeCompare(b.name));
+  const found = q ? searchTracks(q) : { list: [], typos: 0 }, hits = found.list.slice(0, MAX_HITS); shownIds = hits.map(t => t.id);
+  const match = q && matcher(q), named = q ? closest(state.artists, a => match(a.name)) : { list: [...state.artists], typos: 0 };
+  const list = named.list.sort((a, b) => a.name.localeCompare(b.name));
   app.innerHTML = `<div class="view">
     <div class="glow" style="--accent:#6c8cff;opacity:.5"></div>
     ${topbar(`<div class="search">${I.search}<input type="search" id="q" placeholder="Search artists, eras and tracks…" value="${esc(ui.q)}" autocomplete="off"><kbd>/</kbd></div>
@@ -343,6 +415,7 @@ function renderHome(app) {
       <button class="btn" id="importBtn" title="Artist folders, music folders or a spreadsheet">Import</button>
       <button class="btn primary" id="addArtist">${I.plus} Add Artist</button>`}`)}
     <div class="page">
+      ${(list.length ? named : found).typos ? closeNote : ''}
       ${list.length || !q ? `<h2>Artists <span style="color:var(--muted);font-weight:500">${list.length}</span></h2>` : ''}
       ${!list.length && hits.length ? '' : list.length ? `<div class="grid ${state.settings.compact ? 'compact' : ''}">${list.map(a => { const s = stats.get(a.id); return `
         <div class="acard" data-id="${a.id}"><div class="img">${img(a.image, a.name)}</div><b${cstyle(a.color)}>${esc(a.name)}</b>
@@ -350,8 +423,8 @@ function renderHome(app) {
       : `<div class="empty"><h3>${state.artists.length ? 'Nothing matches' : isGuest() ? 'Nothing here yet' : 'Your archive is empty'}</h3>
         <p>${state.artists.length ? 'Try a different search.' : isGuest() ? 'Check back later.' : 'Add an artist, create eras, then drop in your own audio files. Everything stays on this device.'}</p>
         ${state.artists.length || isGuest() ? '' : `<button class="btn primary" id="addArtist2">${I.plus} Add your first artist</button><button class="btn" id="sample">Load sample (no audio)</button>`}</div>`}
-      ${hits.length ? `<h2 class="sr">Tracks <span style="color:var(--muted);font-weight:500">${found.length}</span></h2>
-        <div id="hits">${hits.map((t, i) => trackRow(t, i + 1, true)).join('')}</div>${found.length > hits.length ? `<p style="color:var(--muted)">Showing the first ${MAX_HITS}. Add another word to narrow it down.</p>` : ''}` : ''}
+      ${hits.length ? `<h2 class="sr">Tracks <span style="color:var(--muted);font-weight:500">${found.list.length}</span></h2>${list.length && found.typos && !named.typos ? closeNote : ''}
+        <div id="hits">${hits.map((t, i) => trackRow(t, i + 1, true)).join('')}</div>${found.list.length > hits.length ? `<p style="color:var(--muted)">Showing the first ${MAX_HITS}. Add another word to narrow it down.</p>` : ''}` : ''}
     </div></div>`;
   if (hits.length) { bindRows($('#hits')); updatePlayingUI(); }
   const q$ = $('#q'); q$.addEventListener('input', e => { ui.q = e.target.value; const p = e.target.selectionStart; renderHome(app); const n = $('#q'); n.focus(); n.setSelectionRange(p, p); bindHomeCommon(); });
@@ -408,13 +481,11 @@ function renderArtist(app, a) {
   const groups = eras.map(e => ({ e, ts: [] })), groupOf = new Map(groups.map(g => [g.e.id, g])), loose = [];
   for (const t of visible) (groupOf.get(t.eraId)?.ts || loose).push(t);
   if (loose.length) groups.push({ e: null, ts: loose });
-  const shown = groups.filter(g => g.ts.length || (ui.tab === 'all' && g.e));
-  shownIds = shown.flatMap(g => g.ts.map(t => t.id));
 
   app.innerHTML = `<div class="view ${a.banner ? 'hasbanner' : ''}" id="artistView">
     ${a.banner ? `<div class="banner"><img src="${a.banner}" alt="" draggable="false"></div>` : ''}
     <div class="glow" id="glow"></div>
-    ${topbar(`<div style="flex:1"></div><button class="btn" id="back">← All artists</button>`)}
+    ${topbar(`<div class="search">${I.search}<input type="search" id="q" placeholder="Search eras and tracks…" aria-label="Search this artist’s eras and tracks" value="${esc(ui.aq)}" autocomplete="off"><kbd>/</kbd></div><button class="btn" id="back">← All artists</button>`)}
     <section class="hero">
       <div class="pic">${img(a.image, a.name)}</div>
       <div><div class="kicker">Artist archive</div><h1${cstyle(a.color)}>${esc(a.name)}</h1>
@@ -423,8 +494,7 @@ function renderArtist(app, a) {
         ${isGuest() ? '' : `<div class="actions"><button class="btn primary" id="addEra">${I.plus} Add Era</button><button class="btn" id="addTrack">${I.plus} Add Track</button><button class="btn" id="batch">Batch Upload</button><button class="btn" id="importBtn">Import</button><button class="btn" id="exportBtn">Export</button><button class="btn" id="editArtist">Edit Artist</button></div>`}
       </div></section>
     <nav class="tabs glass" id="tabs">${TABS.map(([k, l]) => `<button class="tab ${ui.tab === k ? 'active' : ''}" data-tab="${k}">${l}<small>${filterTracks(all, k).length}</small></button>`).join('')}</nav>
-    <div class="page" id="eras">${shown.length ? shown.map(g => eraSection(g.e, g.ts, a)).join('') :
-      `<div class="empty"><h3>${all.length ? 'Nothing in this tab' : 'No eras or tracks yet'}</h3><p>${all.length ? 'Try another category.' : isGuest() ? 'Check back later.' : 'Create an era first, then add or batch-upload tracks into it.'}</p></div>`}</div>
+    <div class="page" id="eras"></div>
   </div>`;
 
   // accent glow from artist image (era hover/open can retint)
@@ -441,13 +511,34 @@ function renderArtist(app, a) {
     $('.hero', app).oncontextmenu = ev => { if (ev.target.closest('button')) return; ev.preventDefault(); openMenu({ x: ev.clientX, y: ev.clientY }, [
       ...artistExportItems(a), { label: 'Edit artist', fn: () => artistForm(a) }]); };
   }
-  $$('#tabs .tab').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; render(); });
-  bindEras(app, new Map(shown.map(g => [g.e ? g.e.id : 'none', g.ts])));
+  $$('#tabs .tab').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.searchOpen = null; render(); });
+  const draw = () => drawEras(a, groups, all.length);
+  $('#q').addEventListener('input', e => {
+    ui.aq = e.target.value; ui.searchOpen = null; draw(); updatePlayingUI();
+    const top = $('#eras').offsetTop - 61 - $('#tabs').offsetHeight; if (scrollY > top) window.scrollTo(0, top); // results start just under the stuck tabs (their own offsetTop moves with them)
+  });
+  draw();
+}
+/** The era list of an artist page. Redrawn on its own while searching, so the search box keeps its focus. */
+const AUTO_OPEN_ROWS = 400;
+function drawEras(a, groups, total) {
+  blockObs?.disconnect(); blockObs = null;
+  const q = ui.aq.trim(), box = $('#eras');
+  const found = q ? searchEras(q, groups) : { list: groups.filter(g => g.ts.length || (ui.tab === 'all' && g.e)), typos: 0 };
+  const shown = found.list;
+  shownIds = shown.flatMap(g => g.ts.map(t => t.id));
+  if (q && !ui.searchOpen) { // open the results, as long as that doesn't mean drawing thousands of rows
+    let rows = 0; ui.searchOpen = new Set();
+    for (const g of shown) { rows += Math.min(g.ts.length, 3 * BLOCK); if (rows > AUTO_OPEN_ROWS && ui.searchOpen.size) break; ui.searchOpen.add(g.e ? g.e.id : 'none'); }
+  }
+  box.innerHTML = shown.length ? (found.typos ? closeNote : '') + shown.map(g => eraSection(g.e, g.ts, a)).join('') :
+    `<div class="empty"><h3>${q ? 'Nothing matches' : total ? 'Nothing in this tab' : 'No eras or tracks yet'}</h3><p>${q ? (ui.tab === 'all' ? 'Try a different search.' : 'Try a different search, or the All tab.') : total ? 'Try another category.' : isGuest() ? 'Check back later.' : 'Create an era first, then add or batch-upload tracks into it.'}</p></div>`;
+  bindEras(box, new Map(shown.map(g => [g.e ? g.e.id : 'none', g.ts])));
   showRevealed(shown);
 }
 
 function eraSection(e, ts, a) {
-  const key = e ? e.id : 'none', open = ui.openEras.has(key);
+  const key = e ? e.id : 'none', open = openSet().has(key);
   const years = e ? (e.yearStart ? (e.yearEnd && e.yearEnd !== e.yearStart ? `${e.yearStart}–${e.yearEnd}` : e.yearStart) : 'Undated') : '';
   const head = e ? `<div class="era-head" data-era="${e.id}">
       <div class="cover">${img(e.cover, e.title + 'e')}</div>
@@ -466,7 +557,7 @@ const eraRows = (ts, key) => ts.length > 3 * BLOCK ? blocks(ts, key) : ts.length
 const BLOCK = 50, NEAR = 1000; // px beyond the screen that stay drawn
 let rowH = 54, blockObs = null;
 const blockH = new Map(), blockOf = new WeakMap(); // last known heights; box → {ts, from, id}
-const blockId = (key, from) => ui.tab + '/' + key + '/' + from;
+const blockId = (key, from) => ui.tab + '/' + ui.aq.trim() + '/' + key + '/' + from;
 const blockGuess = (id, n) => blockH.get(id) ?? n * rowH;
 const blocks = (ts, key) => Array.from({ length: Math.ceil(ts.length / BLOCK) }, (_, i) => `<div class="rows" data-from="${i * BLOCK}" style="height:${blockGuess(blockId(key, i * BLOCK), Math.min(BLOCK, ts.length - i * BLOCK))}px"></div>`).join('');
 function fillBlock(el) {
@@ -530,14 +621,14 @@ function bindEras(app, tracks) {
     const key = sec.dataset.key;
     const hd = $('.era-head', sec);
     hd.onclick = ev => { if (ev.target.closest('[data-eramenu]')) return; 
-      if (ui.openEras.has(key)) ui.openEras.delete(key);
-      else { ui.openEras.add(key); const box = $('.era-rows', sec), fresh = !box.firstElementChild;
+      if (openSet().has(key)) openSet().delete(key);
+      else { openSet().add(key); const box = $('.era-rows', sec), fresh = !box.firstElementChild;
         if (fresh) { box.innerHTML = eraRows(tracks.get(key), key); bindRows(box); }
         sec.classList.add('open'); if (fresh) { watchBlocks(box, key, tracks.get(key)); updatePlayingUI(); }
         return;
       }
       sec.classList.remove('open'); };
-    if (ui.openEras.has(key)) watchBlocks($('.era-rows', sec), key, tracks.get(key));
+    if (openSet().has(key)) watchBlocks($('.era-rows', sec), key, tracks.get(key));
     const em = $('[data-eramenu]', sec); if (em) em.onclick = ev => { ev.stopPropagation(); openMenu(em, eraMenuItems(era(em.dataset.eramenu))); };
     if (em) hd.oncontextmenu = ev => { ev.preventDefault(); openMenu({ x: ev.clientX, y: ev.clientY }, eraMenuItems(era(em.dataset.eramenu))); };
     const h = $('.era-head[data-era]', sec); if (h) {

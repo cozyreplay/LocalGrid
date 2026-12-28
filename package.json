@@ -1,6 +1,6 @@
 {
   "name": "localgrid",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Music archive and discography tracker with a local Node.js backend",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
